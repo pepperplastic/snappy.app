@@ -4562,6 +4562,37 @@ function LeadsTab({activeCustomerEmails,onCountChange}) {
 // CUSTOMERS TAB
 // ══════════════════════════════════════════════════════════
 
+// Nov 28: photo estimates tied to this email in Lead Intake (stamped at the
+// Variant B gate / lead form). Shown for customers with no shipment.
+function LeadPhotos({email}) {
+  const [state,setState]=useState({loading:true,photos:[],error:""});
+  useEffect(()=>{
+    let live=true;
+    if(!email){setState({loading:false,photos:[],error:""});return;}
+    setState({loading:true,photos:[],error:""});
+    apiPost({action:"getLeadPhotos",email}).then(r=>{
+      if(!live)return;
+      if(r&&r.success)setState({loading:false,photos:r.photos||[],error:""});
+      else setState({loading:false,photos:[],error:(r&&r.error)||"Could not load photos"});
+    }).catch(e=>{if(live)setState({loading:false,photos:[],error:String(e.message||e)});});
+    return()=>{live=false;};
+  },[email]);
+  if(state.loading) return <div style={{padding:"4px 12px",fontSize:11,color:G.muted}}>Loading photo estimates…</div>;
+  if(state.error) return <div style={{padding:"4px 12px",fontSize:11,color:G.red}}>{state.error}</div>;
+  if(!state.photos.length) return null;
+  return <div style={{display:"flex",flexDirection:"column",gap:6}}>
+    <div style={{fontSize:11,fontWeight:700,color:G.muted,padding:"0 4px",textTransform:"uppercase",letterSpacing:"0.04em"}}>📷 Photo estimates ({state.photos.length})</div>
+    {state.photos.map(p=><a key={p.drive_url} href={p.drive_url} target="_blank" rel="noopener noreferrer" style={{display:"flex",gap:10,alignItems:"center",background:"#fff",borderRadius:8,padding:8,border:`1px solid ${G.border}`,textDecoration:"none"}}>
+      <img src={p.thumb_url} alt="" style={{width:56,height:56,objectFit:"cover",borderRadius:6,background:G.bg,flexShrink:0}}/>
+      <div style={{minWidth:0,flex:1}}>
+        <div style={{fontSize:12,fontWeight:600,color:G.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{p.item||"(no item name)"}</div>
+        {p.estimate&&<div style={{fontSize:11,color:G.gold,fontWeight:700}}>{p.estimate}</div>}
+        {p.ts&&<div style={{fontSize:10,color:G.muted}}>{new Date(p.ts).toLocaleString()}</div>}
+      </div>
+    </a>)}
+  </div>;
+}
+
 function CustomersTab({customers,shipments,contactLogs,onUpdate,onNewShipment}) {
   const isMobile=useIsMobile();
   const [search,setSearch]=useState("");
@@ -4630,7 +4661,7 @@ function CustomersTab({customers,shipments,contactLogs,onUpdate,onNewShipment}) 
         </div>
       </div>
       <div style={{flex:1,overflow:"auto",padding:8,display:"flex",flexDirection:"column",gap:6}}>
-        {selShipments.length===0?<div style={{padding:16,textAlign:"center",color:G.muted,fontSize:12}}>No shipments</div>:
+        {selShipments.length===0?<><div style={{padding:16,textAlign:"center",color:G.muted,fontSize:12}}>No shipments</div><LeadPhotos email={selCustomer.email}/></>:
         selShipments.map(s=><div key={s.shipment_id} onClick={()=>setSelectedShipId(s.shipment_id)} style={{background:"#fff",borderRadius:8,padding:"10px 12px",cursor:"pointer",border:`1px solid ${selectedShipId===s.shipment_id?G.gold:G.border}`,boxShadow:selectedShipId===s.shipment_id?"0 0 0 2px "+G.gold+"33":"none"}}>
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8}}>
             <div style={{fontSize:12,fontWeight:600,color:G.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",flex:1}}>{displayItem(s)}</div>

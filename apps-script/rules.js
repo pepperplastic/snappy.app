@@ -550,6 +550,8 @@ function explainRegistration(email) {
   var leads = [];
   for (var i = 0; i < data.length; i++) {
     if (String(data[i][COL.EMAIL] || '').trim().toLowerCase() !== em) continue;
+    // Nov 28: stamped photo_browse rows (gatePhotos.gs) are photos, not leads.
+    if (String(data[i][COL.TYPE] || '').trim() === 'photo_browse') continue;
     leads.push({ row: i + 2, _t: _rulesDate(data[i][COL.TIMESTAMP]), type: String(data[i][COL.TYPE] || ''), item: String(data[i][COL.ITEM] || ''),
                  estimate: String(data[i][COL.ESTIMATE] || ''), shipping: String(data[i][COL.SHIPPING] || '').trim(),
                  has_address: !!String(data[i][COL.ADDRESS] || '').trim(), session_id: String(data[i][COL.SESSION_ID] || ''),

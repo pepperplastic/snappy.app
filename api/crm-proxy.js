@@ -75,6 +75,7 @@ const WRITE_ACTIONS = new Set([
   'getCommsDashboard', 'addDoNotContact', 'getLabelUrl', 'getRules', 'explainRegistration',
   'getInventoryByBin', 'setListing', 'setInventoryPlan',
   'addInventoryItem', 'updateInventoryItem',
+  'getLeadPhotos',
 ]);
 
 const UPSTREAM_TIMEOUT_MS = 55_000;

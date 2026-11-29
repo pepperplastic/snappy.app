@@ -349,6 +349,7 @@ function doPost(e) {
       'getMarketingRoiRecords',
       'getInventoryByBin','setListing','setInventoryPlan',
       'addInventoryItem','updateInventoryItem',
+      'getLeadPhotos',
     ];
     if (CRM_WRITE_ACTIONS.indexOf(action) !== -1) {
       if (!CRM_SECRET_KEY || (parsed.key || '') !== CRM_SECRET_KEY) {
@@ -407,6 +408,7 @@ function doPost(e) {
     if (action === 'updateCsThread')      return jsonResponse(updateCsThread(parsed.thread_id, parsed.updates));
     if (action === 'getCsNeedsReplyCount') return jsonResponse({ success: true, count: getCsNeedsReplyCount() });
     if (action === 'addPhoto')        return jsonResponse(addPhoto(parsed.data));
+    if (action === 'getLeadPhotos')   return jsonResponse(handleGetLeadPhotos(parsed));   // Nov 28, gatePhotos.gs
     if (action === 'addInventoryPhoto') return jsonResponse(handleAddInventoryPhoto(parsed));
     if (action === 'generateUSPSLabel') return jsonResponse(handleGenerateUSPSLabel(parsed));
     if (action === 'updateContactLog')  return jsonResponse(updateContactLogEntry(parsed));
@@ -518,6 +520,15 @@ function handleLeadIngestion(data) {
 
     sheet.appendRow(row);
 
+    // Nov 28: an emailed submit (Variant B gate, lead form, shipping step)
+    // stamps its email onto this session's email-less photo_browse rows, so the
+    // photos belong to the email even if no shipment ever exists
+    // (gatePhotos.gs).
+    if (data.email && data.sessionId) {
+      try { _stampSessionPhotoEmail(sheet, data.sessionId, data.email); }
+      catch (se) { Logger.log('Session photo stamp (non-fatal): ' + se); }
+    }
+
     // MAY 31 PATCH: reverse-direction orphan claim. When a photo_browse row
     // comes in (no email) but a limit_gate row with the same session_id
     // already exists, attach this photo to that customer's shipment.
@@ -530,6 +541,13 @@ function handleLeadIngestion(data) {
         var iTypeR = Hr.indexOf('Type');
         var iSessR = Hr.indexOf('Session ID');
         var iEmailR = Hr.indexOf('Email');
+        // Nov 28: a photo that arrives after this session already gave an email
+        // (gate or lead form) gets that email stamped too.
+        var sessEmail = _sessionEmail(leadAllR, data.sessionId);
+        if (sessEmail) {
+          try { _stampSessionPhotoEmail(sheet, data.sessionId, sessEmail, leadAllR); }
+          catch (se2) { Logger.log('Late photo stamp (non-fatal): ' + se2); }
+        }
         var foundEmail = null;
         for (var rr = leadAllR.length - 2; rr >= 1; rr--) { // scan backwards
           if (leadAllR[rr][iTypeR] !== 'limit_gate') continue;
@@ -628,6 +646,9 @@ function handleLeadIngestion(data) {
               }
             } catch(pe) { Logger.log('Photo append error (non-fatal): ' + pe.toString()); }
           }
+          // Nov 28: claim still-unlinked photos from this session / this email.
+          try { _claimLeadPhotosToShipment(appendTarget.shipment_id, data.email, data.sessionId, photoUrl); }
+          catch (ce) { Logger.log('Append photo claim (non-fatal): ' + ce); }
 
           // Accumulate customer_message, customer_edits_text, customer_edits
           var appendUpdates = {};
@@ -802,35 +823,10 @@ function handleLeadIngestion(data) {
             // submits contact info — without this, those earlier photos
             // remained orphaned and the shipment showed "No photos."
             // Safe because we only match by exact session_id.
-            if (data.sessionId) {
-              try {
-                var ssRef = SpreadsheetApp.openById(SHEET_ID);
-                var leadSheetRef = ssRef.getSheetByName(TAB.LEADS);
-                var leadAll = leadSheetRef.getDataRange().getValues();
-                var H = leadAll[0];
-                var iSession = H.indexOf('Session ID');
-                var iPhoto = H.indexOf('Photo');
-                var iType = H.indexOf('Type');
-                if (iSession >= 0 && iPhoto >= 0 && iType >= 0) {
-                  var photosSheet = ssRef.getSheetByName(TAB.PHOTOS);
-                  var photosCheck = sheetToObjects(photosSheet);
-                  var alreadyLinked = {};
-                  photosCheck.forEach(function(p) { if (p.drive_url) alreadyLinked[p.drive_url] = true; });
-                  var claimed = 0;
-                  for (var rrr = 1; rrr < leadAll.length; rrr++) {
-                    if (leadAll[rrr][iType] !== 'photo_browse') continue;
-                    if (String(leadAll[rrr][iSession]) !== String(data.sessionId)) continue;
-                    var pUrl = leadAll[rrr][iPhoto];
-                    if (!pUrl || String(pUrl).indexOf('drive.google.com') < 0) continue;
-                    if (alreadyLinked[pUrl]) continue;
-                    if (pUrl === photoUrl) continue; // already wrote the primary one
-                    addPhoto({ shipment_id: shipId, drive_url: pUrl, source: 'lead_intake_sessionmatch' });
-                    claimed++;
-                  }
-                  if (claimed > 0) Logger.log('Claimed ' + claimed + ' same-session orphan photos for ' + shipId);
-                }
-              } catch(ce) { Logger.log('Orphan photo claim error (non-fatal): ' + ce.toString()); }
-            }
+            // Nov 28: also claims photo_browse rows stamped with this email in
+            // the last 30 days (a gate in an earlier session) — gatePhotos.gs.
+            try { _claimLeadPhotosToShipment(shipId, data.email, data.sessionId, photoUrl); }
+            catch(ce) { Logger.log('Orphan photo claim error (non-fatal): ' + ce.toString()); }
 
             // ── Auto-generate and send label ──
             // PAUSED: FedEx PDF format not yet resolved, re-enable after MFA setup
@@ -1420,6 +1416,8 @@ function getShipments(customerId) {
   for (var r = 1; r < leadData.length; r++) {
     var em = String(leadData[r][COL.EMAIL] || '').toLowerCase().trim();
     if (!em || !neededEmails[em]) continue;
+    // Nov 28: stamped photo_browse rows (gatePhotos.gs) aren't a lead touch.
+    if (String(leadData[r][COL.TYPE] || '').trim() === 'photo_browse') continue;
 
     // Check if this row has attribution data
     var hasAttr = !!(
@@ -1535,6 +1533,8 @@ function getAttributionForCustomer(customerId) {
   for (var r = 1; r < data.length; r++) {
     var em = (data[r][COL.EMAIL] || '').toString().toLowerCase().trim();
     if (em !== targetEmail) continue;
+    // Nov 28: stamped photo_browse rows (gatePhotos.gs) aren't a lead touch.
+    if (String(data[r][COL.TYPE] || '').trim() === 'photo_browse') continue;
     var ts = data[r][COL.TIMESTAMP];
     var tsDate = ts instanceof Date ? ts : new Date(ts);
     if (isNaN(tsDate.getTime())) continue;
@@ -2370,7 +2370,10 @@ function sendDailyPhotoDigest() {
       };
 
       if (email && email.indexOf('@') !== -1) {
-        if (source === 'photo_browse') continue;
+        // Nov 28: photo_browse rows can carry an email now (stamped when the
+        // session gives one at the gate / lead form — gatePhotos.gs). They are
+        // that customer's photos, so they list under the email; the item|estimate
+        // dedup below drops the lead form's re-upload of the same photo.
         if (!namedMap[email]) {
           namedMap[email] = { name: name, email: email, ip: ip, items: [], seenFileIds: {}, hasShipment: false };
         }
@@ -8207,8 +8210,11 @@ function _recoveryCore(daysBack, maxSend, dryRun, minEst) {
     if (ts && (!e.ts || ts > e.ts)) e.ts = ts;            // track most recent activity
     if (ts && ts >= cutoff) e.inWindow = true;            // had activity in the window
     // capture best item/estimate/name from any row for this email
-    if (!e.item && r[COL.ITEM])      e.item = String(r[COL.ITEM]);
-    if (!e.estimate && r[COL.ESTIMATE]) e.estimate = String(r[COL.ESTIMATE]);
+    // Nov 28: stamped photo_browse rows (gatePhotos.gs) don't supply the
+    // email's item/estimate, so the email reads the same as before stamping.
+    var isPhotoRow = String(r[COL.TYPE] || '').trim() === 'photo_browse';
+    if (!isPhotoRow && !e.item && r[COL.ITEM])      e.item = String(r[COL.ITEM]);
+    if (!isPhotoRow && !e.estimate && r[COL.ESTIMATE]) e.estimate = String(r[COL.ESTIMATE]);
     if (!e.firstName && r[COL.NAME]) e.firstName = String(r[COL.NAME]).split(' ')[0];
     e.rowIdx = i;  // last row for this email (where we'll stamp the flag)
   }

@@ -59,6 +59,7 @@ function highValueIncompletes() {
     var ts       = leadsData[r][COL_TIMESTAMP];
 
     if (!email || email.indexOf('@') === -1) continue;
+    if (String(leadsData[r][1] || '').trim() === 'photo_browse') continue;  // Nov 28: stamped photo rows (gatePhotos.gs)
     if (!estimate) continue;
     if (shipping && address) continue;
     if (activeEmails[email]) continue;
