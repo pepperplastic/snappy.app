@@ -748,6 +748,15 @@ function handleLeadIngestion(data) {
             }
           }
 
+          // Dec 1: an addition to a shipment whose label is already issued is
+          // logged to the Contact Log; notifyNewRegistrations alerts only when
+          // the added item is high risk or the combined estimate crosses
+          // TRIAGE_EST_HIGH_MAX because of it (drip.gs).
+          if (String(appendTarget.stage || '').trim() === 'outbound_complete') {
+            try { _regAddedToOpenShipment(appendTarget, data, aiRisk, !!(dupInItemCol || dupInNotes)); }
+            catch (ae) { Logger.log('Added-to-open-shipment log (non-fatal): ' + ae); }
+          }
+
         } else if (data.shippingMethod && data.address) {console.log('PATH: creating new shipment');
         try { SpreadsheetApp.openById(SHEET_ID).getSheetByName('DebugLog').appendRow([new Date(), 'PATH_CREATE', data.email||'', '', '', '', '']); } catch(e) {}
           // ── CREATE MODE: no pre-received shipment exists ──
