@@ -184,7 +184,7 @@ function _regAlertRisk(s) {
 // kind is REG_ADDED_KIND.ALERT only when the added item is ai_risk high, or the
 // shipment's combined estimate high crosses TRIAGE_EST_HIGH_MAX because of this
 // addition; notifyNewRegistrations sends "⚠ ADDED" alerts for those only.
-var REG_ADDED_KIND = { LOG: 'auto:reg-added', ALERT: 'auto:reg-added-alert' };
+var REG_ADDED_KIND = { LOG: 'auto:reg-added', ALERT: 'auto:reg-added-alert', DUP: 'auto:reg-added-dup' };
 
 // High end of a "$240 – $480" / "$300" string, 0 if none.
 function _regEstHigh(est) {
@@ -203,23 +203,62 @@ function _regCombinedHigh(s) {
   return total;
 }
 
+// Dec 4: an identical item title on the same shipment within this window is a
+// duplicate submission — logged, never alerted. (Intake's manifest dedup
+// already keeps it off the item column and notes.)
+var REG_ADDED_DUP_MIN = 10;
+
+function _regTitleNorm(t) { return String(t || '').trim().toLowerCase().replace(/\s+/g, ' '); }
+
+// True when this title already reached this shipment in the last
+// REG_ADDED_DUP_MIN minutes: as the shipment's own item (created that recently)
+// or as an earlier "added to open shipment" Contact Log entry.
+function _regIsRecentDuplicate(ship, title) {
+  var t = _regTitleNorm(title);
+  if (!t) return false;
+  var since = Date.now() - REG_ADDED_DUP_MIN * 60000;
+  var made = ship.created_at ? new Date(ship.created_at).getTime() : 0;
+  if (made >= since) {
+    var tokens = String(ship.item || '').split(/\s*\+\s*/).map(_regTitleNorm);
+    if (tokens.indexOf(t) !== -1) return true;
+  }
+  var logs = sheetToObjects(SpreadsheetApp.openById(SHEET_ID).getSheetByName(TAB.CONTACT_LOG));
+  for (var i = logs.length - 1; i >= 0; i--) {
+    var l = logs[i];
+    if (l.shipment_id !== ship.shipment_id) continue;
+    if (String(l.kind || '').indexOf('auto:reg-added') !== 0) continue;
+    var ts = l.timestamp ? new Date(l.timestamp).getTime() : 0;
+    if (!ts || ts < since) continue;
+    if (_regTitleNorm(l.notes).indexOf(': ' + t) !== -1) return true;
+  }
+  return false;
+}
+
 function _regAddedToOpenShipment(ship, data, aiRisk, wasDuplicate) {
   var item = String(data.item || '').trim() || '(no item text)';
   var est = String(data.offerRange || '').trim();
+  var base = { customer_id: ship.customer_id, shipment_id: ship.shipment_id, type: 'note', direction: '', source: 'auto' };
+
+  if (String(data.item || '').trim() && _regIsRecentDuplicate(ship, data.item)) {
+    var dupNote = 'Duplicate submission (same item within ' + REG_ADDED_DUP_MIN + ' min) on open shipment (label issued): ' + item + (est ? ' (' + est + ')' : '');
+    addContactLog(Object.assign({}, base, { kind: REG_ADDED_KIND.DUP, notes: dupNote.slice(0, 300) }));
+    Logger.log(dupNote);
+    return;
+  }
+
   var before = _regCombinedHigh(ship);
   var after = before + (wasDuplicate ? 0 : _regEstHigh(est));
-  var reasons = [];
-  if (aiRisk && String(aiRisk.ai_risk || '').toLowerCase() === 'high') {
-    reasons.push('added item is HIGH RISK' + (aiRisk.ai_risk_flags ? ' (' + aiRisk.ai_risk_flags + ')' : ''));
-  }
-  if (before < TRIAGE_EST_HIGH_MAX && after >= TRIAGE_EST_HIGH_MAX) {
-    reasons.push('combined estimate high $' + before.toLocaleString() + ' → $' + after.toLocaleString() + ' (≥ $' + TRIAGE_EST_HIGH_MAX.toLocaleString() + ')');
-  }
-  var notes = (reasons.length ? '⚠ ADDED to open shipment (label issued): ' : 'Added to open shipment (label issued): ') +
+  var rules = [];   // which exception fired: RISK and/or VALUE $x → $y
+  if (aiRisk && String(aiRisk.ai_risk || '').toLowerCase() === 'high') rules.push('RISK');
+  if (before < TRIAGE_EST_HIGH_MAX && after >= TRIAGE_EST_HIGH_MAX) rules.push('VALUE $' + before.toLocaleString() + ' → $' + after.toLocaleString());
+  var sentAt = String(ship.added_alert_sent_at || '').trim();
+  var alert = rules.length > 0 && !sentAt;   // at most one ⚠ ADDED per shipment
+  var notes = (alert ? '⚠ ADDED [' + rules.join('; ') + '] to open shipment (label issued): ' : 'Added to open shipment (label issued): ') +
     item + (est ? ' (' + est + ')' : '') + (wasDuplicate ? ' — same item as before' : '') +
-    ' · combined high $' + after.toLocaleString() + (reasons.length ? ' · ' + reasons.join('; ') : '');
-  addContactLog({ customer_id: ship.customer_id, shipment_id: ship.shipment_id, type: 'note', direction: '', source: 'auto',
-                  kind: reasons.length ? REG_ADDED_KIND.ALERT : REG_ADDED_KIND.LOG, notes: notes.slice(0, 300) });
+    ' · combined high $' + after.toLocaleString() +
+    (rules.length && aiRisk && aiRisk.ai_risk_flags ? ' · risk flags: ' + aiRisk.ai_risk_flags : '') +
+    (rules.length && !alert ? ' · would alert [' + rules.join('; ') + '] but ⚠ ADDED already sent ' + sentAt : '');
+  addContactLog(Object.assign({}, base, { kind: alert ? REG_ADDED_KIND.ALERT : REG_ADDED_KIND.LOG, notes: notes.slice(0, 300) }));
   Logger.log(notes);
 }
 
@@ -309,30 +348,41 @@ function notifyNewRegistrations() {
     var t = l.timestamp ? new Date(l.timestamp) : null;
     return t && !isNaN(t.getTime()) && t > lastAdd;
   }).sort(function (a, b) { return String(a.timestamp).localeCompare(String(b.timestamp)); });
+  // Dec 4: at most one ⚠ ADDED per shipment, ever — added_alert_sent_at on the
+  // shipment is set when it sends; later entries for that shipment are skipped.
+  var sentAdded = 0, skippedAdded = 0;
+  if (added.length) _ensureCols(ss.getSheetByName(TAB.SHIPMENTS), ['added_alert_sent_at']);
   added.forEach(function (l) {
+    var t = new Date(l.timestamp); if (t > newestAdd) newestAdd = t;
     var s = shipById[l.shipment_id] || {};
+    if (String(s.added_alert_sent_at || '').trim()) { skippedAdded++; return; }
     var cu = custs[l.customer_id] || {};
     var name = cu.name || '(no name)';
-    var note = String(l.notes || '').replace(/^⚠ ADDED to open shipment \(label issued\):\s*/, '');
-    var sms = '⚠ ADDED: ' + l.shipment_id + ' — ' + name + ' added to a shipment with a label issued · ' + note.slice(0, 220) +
+    var m = String(l.notes || '').match(/^⚠ ADDED \[([^\]]+)\] to open shipment \(label issued\):\s*/);
+    var rule = m ? m[1] : 'RULE?';
+    var note = m ? String(l.notes).slice(m[0].length) : String(l.notes || '');
+    var sentIso = new Date().toISOString();
+    try { updateShipment(l.shipment_id, { added_alert_sent_at: sentIso }); s.added_alert_sent_at = sentIso; }
+    catch (e) { Logger.log('added_alert_sent_at write: ' + e); }
+    sentAdded++;
+    var sms = '⚠ ADDED [' + rule + ']: ' + l.shipment_id + ' — ' + name + ' added to a shipment with a label issued · ' + note.slice(0, 200) +
               ' · ' + REG_ALERT_CRM + '?shp=' + l.shipment_id;
     try { sendSms(REG_ALERT_PHONE, 'David', sms); } catch (e) { Logger.log('added alert sms: ' + e); }
     try {
-      MailApp.sendEmail(REG_ALERT_EMAIL, '⚠ ADDED to labeled shipment: ' + name + ' — ' + l.shipment_id,
-        'Name: ' + name + '\nEmail: ' + (cu.email || '') + '\nPhone: ' + (cu.phone || '') +
+      MailApp.sendEmail(REG_ALERT_EMAIL, '⚠ ADDED [' + rule + '] to labeled shipment: ' + name + ' — ' + l.shipment_id,
+        'Rule: ' + rule + '\nName: ' + name + '\nEmail: ' + (cu.email || '') + '\nPhone: ' + (cu.phone || '') +
         '\nAdded: ' + note + '\nItems now: ' + (String(s.item || '').trim() || '—') + '\nEstimate: ' + (String(s.estimate || '').trim() || '—') +
         '\nStage: ' + (s.stage || '—') + (s.outbound_tracking ? ' · tracking ' + s.outbound_tracking : '') +
         (s.customer_message ? '\nMessage: ' + s.customer_message : '') +
         '\n\nThe label was already issued — the customer added to this shipment instead of registering again.\n' +
         l.shipment_id + ' → ' + REG_ALERT_CRM + '?shp=' + l.shipment_id);
     } catch (e) { Logger.log('added alert email: ' + e); }
-    var t = new Date(l.timestamp); if (t > newestAdd) newestAdd = t;
   });
   props.setProperty('REG_ALERT_LAST_ADDED_ISO', newestAdd.toISOString());
 
   Logger.log('notifyNewRegistrations: ' + fresh.length + ' new since ' + lastIso + ' · ' + updated.length + ' updated since ' + lastActIso +
-             ' · ' + added.length + ' ⚠ added since ' + lastAddIso);
-  return fresh.length + updated.length + added.length;
+             ' · ⚠ added since ' + lastAddIso + ': ' + sentAdded + ' sent, ' + skippedAdded + ' skipped (already alerted)');
+  return fresh.length + updated.length + sentAdded;
 }
 
 function createRegAlertTrigger() {
