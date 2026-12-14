@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback, Fragment } from "react";
 
 function useIsMobile() {
   const [isMobile, setIsMobile] = useState(typeof window !== "undefined" && window.innerWidth < 768);
@@ -2506,6 +2506,45 @@ function LabelPdfLink({shipmentId}) {
   </div>;
 }
 
+// Dec 14: every Sales row naming this shipment (partial sales). Read-only.
+let _salesCache = { at: 0, rows: null, p: null };
+function loadSalesCached() {
+  if (_salesCache.rows && Date.now() - _salesCache.at < 60000) return Promise.resolve(_salesCache.rows);
+  if (_salesCache.p) return _salesCache.p;
+  _salesCache.p = apiPost({action:"getSales"}).then(r=>{
+    _salesCache.p = null;
+    if (r && r.success) { _salesCache = { at: Date.now(), rows: r.sales||[], p: null }; return _salesCache.rows; }
+    throw new Error((r && r.error) || "no response");
+  }, e=>{ _salesCache.p = null; throw e; });
+  return _salesCache.p;
+}
+function ShipmentSales({shipment, allShipments}) {
+  const [sales,setSales] = useState(null);
+  const [err,setErr] = useState("");
+  useEffect(()=>{ let live=true; loadSalesCached().then(r=>{if(live)setSales(r);}).catch(e=>{if(live)setErr(String(e.message||e));}); return ()=>{live=false;}; },[shipment.shipment_id]);
+  if (err) return <div style={{fontSize:11,color:G.red}}>Sales: {err}</div>;
+  if (!sales) return null;
+  const mine = sales.filter(x=>saleIdsOf(x).includes(shipment.shipment_id));
+  if (!mine.length) return null;
+  const shipById = {}; (allShipments||[]).forEach(s=>shipById[s.shipment_id]=s); shipById[shipment.shipment_id]=shipment;
+  const st = salesStateIndex(sales, shipById)[shipment.shipment_id];
+  return <div style={{background:"#FFF8EE",borderRadius:6,padding:"8px 12px",border:`1px solid ${G.gold}40`}}>
+    <div style={{fontSize:10,fontWeight:700,color:G.gold,letterSpacing:"0.08em",textTransform:"uppercase",marginBottom:6}}>
+      Sales ({mine.length}){st ? (st.closed ? " · closed out" : ` · open — ${fmt$(st.remaining_cost)} cost / ${fmt$(Math.round(st.remaining_appraised))} appraised left`) : ""}
+    </div>
+    {mine.sort((a,b)=>new Date(a.sale_date||a.created_at)-new Date(b.sale_date||b.created_at)).map(x=>{
+      const cb = saleNum(x.cost_basis);
+      return <div key={x.sale_id} style={{display:"flex",gap:10,fontSize:12,padding:"3px 0",borderTop:`1px solid ${G.border}`,alignItems:"baseline",flexWrap:"wrap"}}>
+        <span style={{fontWeight:700,textTransform:"uppercase",fontSize:10,color:G.muted,minWidth:58}}>{String(x.sale_type||"sale")}</span>
+        <span style={{fontWeight:700,color:G.text}}>{fmt$(x.amount)}</span>
+        <span style={{color:G.muted}}>cost basis {cb===null ? "— (whole shipment)" : fmt$(cb)}{saleIdsOf(x).length>1?` · bundle of ${saleIdsOf(x).length}`:""}</span>
+        <span style={{color:G.text,flex:1,minWidth:100}}>{x.item_note||<span style={{color:G.muted}}>no item note</span>}</span>
+        {(cb===null || saleTrue(x.closes_shipment)) && <span style={{fontSize:10,fontWeight:700,color:G.green}}>CLOSES</span>}
+      </div>;
+    })}
+  </div>;
+}
+
 function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onUpdate,onNewShipment,onClose}) {
   const [modal,setModal]=useState(null);
   const [localLogs,setLocalLogs]=useState(contactLogs||[]);
@@ -3301,6 +3340,7 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
             {shipment.appraised_value&&<div style={{fontSize:11,color:G.muted}}>Appraised: {fmt$(shipment.appraised_value)}</div>}
             {shipment.payment_method&&<div style={{fontSize:11,color:G.muted}}>via {shipment.payment_method} {shipment.payment_info}</div>}
           </div>}
+          {shipment.purchase_price&&<ShipmentSales shipment={shipment} allShipments={allShipments}/>}
           <Field label="Shipping Type" value={shipment.shipping_type}/>
           <InlineBinEditor shipment={shipment} onUpdate={onUpdate}/>
           <InspectionPanel shipment={shipment} onUpdate={onUpdate}/>
@@ -4862,6 +4902,11 @@ function SalesTab({shipments, customers}) {
     const manual = parseFloat(sale.manual_cost);
     const hasManual = !isNaN(manual) && manual > 0;
     if (ships.length === 0 && hasManual) totalCost = manual;
+    // Dec 14: a linked row costs its cost_basis — the part of the shipments it
+    // used up — so several partial sales of one shipment add up to its paid
+    // amount once, never once per row. Blank (pre-migration) = whole shipment.
+    const cb = saleNum(sale.cost_basis);
+    if (ships.length > 0 && cb !== null) totalCost = cb;
     // No linked shipments (refiner, bulk melt, or simply unmatched) → impute
     // cost at the assumed margin.
     if (isRefinerSale(sale) && !hasManual && revenue > 0) {
@@ -4922,9 +4967,29 @@ function SalesTab({shipments, customers}) {
   }, {gross:0, fees:0, cost:0, profit:0, expected:0});
   const footSkipped = shown.length - footerRows.length;   // expected rows in view but not in the totals
 
+  // Dec 14: rows that share a shipment sit together, newest group first.
+  // A row joins the group of the first of its shipments that appears on
+  // another shown row.
+  const shownOrdered = (()=>{
+    const byDate = shown.slice().sort((a,b)=>new Date(b.sale_date||b.created_at)-new Date(a.sale_date||a.created_at));
+    const count = {}; byDate.forEach(x=>saleIdsOf(x).forEach(id=>{count[id]=(count[id]||0)+1;}));
+    const keyOf = x => saleIdsOf(x).find(id=>count[id]>1) || null;
+    const seen = {}, out = [];
+    byDate.forEach(x=>{
+      const k = keyOf(x);
+      if (!k) { out.push({sale:x,group:null}); return; }
+      if (seen[k]) return;
+      seen[k] = true;
+      const members = byDate.filter(y=>keyOf(y)===k);
+      members.forEach((y,i)=>out.push({sale:y,group:k,first:i===0,size:members.length}));
+    });
+    return out;
+  })();
+  const partIdx = salesStateIndex(sales, shipById);
+
   return <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden",padding:24,background:G.bg}}>
-    {showAdd && <SaleModal shipments={shipments} customers={customers} onSave={()=>{setShowAdd(false);loadSales();}} onCancel={()=>setShowAdd(false)} initialShipmentIds={[]}/>}
-    {editingSale && <SaleModal shipments={shipments} customers={customers} sale={editingSale} onSave={()=>{setEditingSale(null);loadSales();}} onCancel={()=>setEditingSale(null)} initialShipmentIds={String(editingSale.shipment_ids||"").split(",").map(x=>x.trim()).filter(Boolean)}/>}
+    {showAdd && <SaleModal shipments={shipments} customers={customers} sales={sales} onSave={()=>{setShowAdd(false);loadSales();}} onCancel={()=>setShowAdd(false)} initialShipmentIds={[]}/>}
+    {editingSale && <SaleModal shipments={shipments} customers={customers} sales={sales} sale={editingSale} onSave={()=>{setEditingSale(null);loadSales();}} onCancel={()=>setEditingSale(null)} initialShipmentIds={String(editingSale.shipment_ids||"").split(",").map(x=>x.trim()).filter(Boolean)}/>}
 
     <div style={{display:"flex",alignItems:"center",marginBottom:20,gap:14}}>
       <h2 style={{margin:0,fontSize:22,color:G.text}}>Sales</h2>
@@ -4974,8 +5039,9 @@ function SalesTab({shipments, customers}) {
              <th style={{textAlign:"left",padding:"10px 12px",borderTopLeftRadius:10}}>Date</th>
              <th style={{textAlign:"left",padding:"10px 12px"}}>Buyer</th>
              <th style={{textAlign:"left",padding:"10px 12px"}}>Items</th>
+             <th style={{textAlign:"left",padding:"10px 12px"}}>Item note</th>
              <th style={{textAlign:"left",padding:"10px 12px"}}>Payment</th>
-             <th style={{textAlign:"right",padding:"10px 12px"}}>Cost</th>
+             <th style={{textAlign:"right",padding:"10px 12px"}}>Cost basis</th>
              <th style={{textAlign:"right",padding:"10px 12px"}}>Sold For</th>
              <th style={{textAlign:"right",padding:"10px 12px"}}>Fees</th>
              <th style={{textAlign:"right",padding:"10px 12px"}}>Profit</th>
@@ -4984,8 +5050,14 @@ function SalesTab({shipments, customers}) {
            </tr>
          </thead>
          <tbody>
-           {shown.slice().sort((a,b)=>new Date(b.sale_date||b.created_at)-new Date(a.sale_date||a.created_at)).map(sale => {
+           {shownOrdered.map(({sale,group,first,size}) => {
              const s = summarizeSale(sale);
+             const gst = group ? partIdx[group] : null;
+             const groupHead = group && first ? <tr key={"g-"+group+"-"+sale.sale_id} style={{background:"#FFF8EE"}}>
+               <td colSpan={11} style={{padding:"6px 12px",fontSize:11,fontWeight:700,color:G.gold,borderLeft:`3px solid ${G.gold}`,letterSpacing:"0.04em"}}>
+                 {group} · {size} sale rows{gst ? (gst.closed ? " · closed out" : ` · open — $${gst.remaining_cost.toFixed(2)} cost / $${gst.remaining_appraised.toFixed(2)} appraised left`) : ""}
+               </td>
+             </tr> : null;
              const tint = s.type==="loss" ? "#FFF6F6" : s.type==="expected" ? "#F5F8FF" : s.type==="discretionary" ? "#FAF4FF" : "#fff";
              const chip = s.type==="loss"
                ? <span style={{background:"#FFE8E8",color:G.red,borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:700,marginLeft:6}}>LOSS</span>
@@ -4994,12 +5066,16 @@ function SalesTab({shipments, customers}) {
                : s.type==="discretionary"
                ? <span style={{background:"#F3E8FF",color:G.purple,borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:700,marginLeft:6}}>DISCRETIONARY</span>
                : null;
-             return <tr key={sale.sale_id} style={{borderBottom:`1px solid ${G.border}`,fontSize:13,background:tint}}>
-               <td style={{padding:"10px 12px",color:G.muted}}>{fmtSaleDate(sale.sale_date || sale.created_at)}</td>
+             return <Fragment key={sale.sale_id}>{groupHead}<tr style={{borderBottom:`1px solid ${G.border}`,fontSize:13,background:tint}}>
+               <td style={{padding:"10px 12px",color:G.muted,borderLeft:group?`3px solid ${G.gold}`:undefined}}>{fmtSaleDate(sale.sale_date || sale.created_at)}</td>
                <td style={{padding:"10px 12px",fontWeight:600}}>{sale.buyer_name}{chip}</td>
                <td style={{padding:"10px 12px",fontSize:12,color:G.muted,maxWidth:300}}>
                  <div>{s.items.length} item{s.items.length!==1?"s":""}{s.customerNames?` · from ${s.customerNames}`:""}</div>
                  <div style={{fontSize:11,marginTop:2}}>{s.ids.join(", ")}</div>
+               </td>
+               <td style={{padding:"10px 12px",fontSize:12,color:G.text,maxWidth:200}}>
+                 {sale.item_note || <span style={{color:G.muted}}>—</span>}
+                 {s.ids.length>0 && saleNum(sale.cost_basis)!==null && !saleTrue(sale.closes_shipment) && <div style={{fontSize:10,fontWeight:700,color:G.orange,marginTop:2}}>PARTIAL</div>}
                </td>
                <td style={{padding:"10px 12px",fontSize:12,color:G.muted,textTransform:"capitalize"}}>{sale.payment_method ? sale.payment_method.replace(/_/g," ") : "—"}</td>
                <td style={{padding:"10px 12px",textAlign:"right",color:G.muted}} title={s.imputed?`Assumed cost — no linked shipment. Imputed at ${s.assumedPct}% margin. Edit the sale to change.`:""}>
@@ -5024,7 +5100,7 @@ function SalesTab({shipments, customers}) {
                    if(r?.success) loadSales(); else alert("Delete failed: "+(r?.error||"unknown"));
                  }}>Delete</Btn>
                </td>
-             </tr>;
+             </tr></Fragment>;
            })}
          </tbody>
          {(()=>{
@@ -5032,7 +5108,7 @@ function SalesTab({shipments, customers}) {
            const num = {...ft,textAlign:"right"};
            return <tfoot>
              <tr>
-               <td colSpan={4} style={{...ft,borderBottomLeftRadius:10}}>
+               <td colSpan={5} style={{...ft,borderBottomLeftRadius:10}}>
                  {typeFilter==="expected" ? "Projected total" : "Total"}
                  <span style={{fontWeight:400,color:G.muted,marginLeft:8,fontSize:12}}>
                    {shown.length} row{shown.length!==1?"s":""}
@@ -5166,8 +5242,43 @@ function InventoryEstimatePanel({totalProfit, totalLost, totalExpected, totalCos
   </div>;
 }
 
+// ── Partial sales (Dec 14) — mirrors _salesStateIndex in Code.gs ──────────
+// Each Sales row's cost_basis is the part of its shipments' paid amount it uses
+// up, split across a bundle in proportion to what each was paid. A row with no
+// cost_basis (before migrateSalesCostBasis) uses up the whole shipment and
+// closes it.
+const saleIdsOf = sale => String(sale.shipment_ids||"").split(",").map(x=>x.trim()).filter(Boolean);
+const saleNum = v => { const n=parseFloat(String(v??"").replace(/[^0-9.\-]/g,"")); return isNaN(n)?null:n; };
+const saleTrue = v => v===true || /^(true|yes|1)$/i.test(String(v??"").trim());
+function salesStateIndex(sales, shipById, excludeSaleId) {
+  const out = {};
+  const st = id => out[id] || (out[id] = { sales:[], consumed:0, closed:false,
+    paid: parseFloat(shipById[id]?.purchase_price)||0, appraised: parseFloat(shipById[id]?.appraised_value)||0 });
+  (sales||[]).forEach(sale => {
+    if (excludeSaleId && sale.sale_id===excludeSaleId) return;
+    const ids = saleIdsOf(sale); if (!ids.length) return;
+    // Bundle split by what each shipment still had left (rows in sheet order).
+    const leftOf = id => Math.max(0, st(id).paid - st(id).consumed);
+    const leftTotal = ids.reduce((t,id)=>t+leftOf(id),0);
+    const paidTotal = ids.reduce((t,id)=>t+st(id).paid,0);
+    const cb = saleNum(sale.cost_basis), legacy = cb===null;
+    const shares = {}; ids.forEach(id => { shares[id] = leftTotal>0 ? leftOf(id)/leftTotal : (paidTotal>0 ? st(id).paid/paidTotal : 1/ids.length); });
+    ids.forEach(id => {
+      const x = st(id), share = shares[id];
+      x.sales.push(sale);
+      x.consumed += legacy ? x.paid : cb*share;
+      if (legacy || saleTrue(sale.closes_shipment)) x.closed = true;
+    });
+  });
+  Object.values(out).forEach(x => {
+    x.remaining_cost = Math.max(0, Math.round((x.paid - x.consumed)*100)/100);
+    x.remaining_appraised = x.paid>0 ? Math.max(0, x.appraised*(x.remaining_cost/x.paid)) : (x.consumed>0 ? 0 : x.appraised);
+  });
+  return out;
+}
+
 // SaleModal — add or edit a sale
-function SaleModal({shipments, customers, sale, onSave, onCancel, initialShipmentIds}) {
+function SaleModal({shipments, customers, sale, sales, onSave, onCancel, initialShipmentIds}) {
   const isEdit = !!sale;
   const [buyerName, setBuyerName] = useState(sale?.buyer_name || "");
   const [amount, setAmount] = useState(sale?.amount || "");
@@ -5190,6 +5301,13 @@ function SaleModal({shipments, customers, sale, onSave, onCancel, initialShipmen
   // to point at, but you still know roughly what you paid.
   const [manualCost, setManualCost] = useState(sale?.manual_cost ?? "");
   const [expectedExtra, setExpectedExtra] = useState(sale?.expected_extra ?? "");
+  // Dec 14: partial sales. Cost basis pre-fills with what's left of the linked
+  // shipments' cost; "Closes out" defaults to cost basis ≥ remaining until the
+  // box is touched.
+  const [costBasis, setCostBasis] = useState(sale && String(sale.cost_basis??"").trim()!=="" ? String(sale.cost_basis) : null);  // null = follow remaining
+  const [itemNote, setItemNote] = useState(sale?.item_note || "");
+  const [closesTouched, setClosesTouched] = useState(!!(sale && String(sale.closes_shipment??"").trim()!=="" && String(sale.cost_basis??"").trim()!==""));
+  const [closesChecked, setClosesChecked] = useState(saleTrue(sale?.closes_shipment));
 
   const custById = useMemo(() => {
     const m = {}; customers.forEach(c => m[c.customer_id] = c); return m;
@@ -5222,6 +5340,7 @@ function SaleModal({shipments, customers, sale, onSave, onCancel, initialShipmen
     // shipment or tick "Refiner / bulk melt" — so unmatched sales got labelled
     // as refiner melts just to get past this gate, which polluted the data.
     // An unlinked sale simply gets an imputed cost, clearly marked with * .
+    if (cbTooBig) { alert(`Cost basis $${cbValue.toFixed(2)} is more than the remaining cost $${remainingCost.toFixed(2)}`); return; }
     setSaving(true);
     try {
       const action = isEdit ? "updateSale" : "addSale";
@@ -5235,7 +5354,11 @@ function SaleModal({shipments, customers, sale, onSave, onCancel, initialShipmen
         sale_type: entryType,
         // Only a sale carries a back end; clear it if the row is re-typed.
         expected_extra: entryType === "sale" && parseFloat(expectedExtra) > 0 ? parseFloat(expectedExtra).toFixed(2) : "",
-        manual_cost: String(manualCost ?? "").trim() === "" ? "" : String(parseFloat(manualCost) || "")};
+        manual_cost: String(manualCost ?? "").trim() === "" ? "" : String(parseFloat(manualCost) || ""),
+        item_note: itemNote.trim(),
+        // Partial sales: linked rows only. Unlinked rows keep manual/imputed cost.
+        cost_basis: unlinked ? "" : cbValue.toFixed(2),
+        closes_shipment: unlinked ? "" : (closes ? "TRUE" : "FALSE")};
       const payload = isEdit
         ? {action,sale_id:sale.sale_id,updates:fields}
         : {action,data:fields};
@@ -5245,10 +5368,30 @@ function SaleModal({shipments, customers, sale, onSave, onCancel, initialShipmen
     setSaving(false);
   }
 
-  const totalCost = selectedShipIds.reduce((sum, id) => {
-    const s = shipments.find(x => x.shipment_id === id);
-    return sum + (parseFloat(s?.purchase_price) || 0);
-  }, 0);
+  // What the OTHER sale rows left on the selected shipments.
+  const shipByIdAll = useMemo(()=>{ const m={}; shipments.forEach(s=>m[s.shipment_id]=s); return m; },[shipments]);
+  const partState = useMemo(()=>salesStateIndex(sales, shipByIdAll, sale?.sale_id), [sales, shipByIdAll, sale]);
+  const linkedIds = refinerSale ? [] : selectedShipIds;
+  const remainingCost = Math.round(linkedIds.reduce((t,id)=>t+(partState[id] ? partState[id].remaining_cost : (parseFloat(shipByIdAll[id]?.purchase_price)||0)),0)*100)/100;
+  const cbValue = costBasis===null ? remainingCost : (saleNum(costBasis) ?? 0);
+  const closesDefault = cbValue >= remainingCost - 0.005;
+  const closes = closesTouched ? closesChecked : closesDefault;
+  const cbTooBig = linkedIds.length>0 && cbValue > remainingCost + 0.005;
+  // Remaining after this sale: cost_basis split across the shipments by paid.
+  const after = (()=>{
+    const paidTotal = linkedIds.reduce((t,id)=>t+(parseFloat(shipByIdAll[id]?.purchase_price)||0),0);
+    let cost=0, appr=0;
+    linkedIds.forEach(id=>{
+      const s = shipByIdAll[id]||{}, paid = parseFloat(s.purchase_price)||0, ap = parseFloat(s.appraised_value)||0;
+      const before = partState[id] ? partState[id].remaining_cost : paid;
+      // same split as the backend: by what's left, else by paid
+      const share = remainingCost>0 ? before/remainingCost : (paidTotal>0 ? paid/paidTotal : 1/linkedIds.length);
+      const left = Math.max(0, before - cbValue*share);
+      cost += left; appr += paid>0 ? ap*(left/paid) : 0;
+    });
+    return {cost, appr};
+  })();
+  const totalCost = linkedIds.length ? cbValue : 0;
   const profit = (parseFloat(amount) || 0) - totalCost;
 
   return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center",padding:20}} onClick={e=>e.target===e.currentTarget&&onCancel()}>
@@ -5375,12 +5518,45 @@ function SaleModal({shipments, customers, sale, onSave, onCancel, initialShipmen
                 </div>
                 <div style={{fontSize:12,color:G.muted,textAlign:"right"}}>
                   <div>Cost: ${parseFloat(s.purchase_price||0).toFixed(2)}</div>
+                  {partState[s.shipment_id] && <div style={{color:partState[s.shipment_id].closed?G.red:G.orange}}>
+                    {partState[s.shipment_id].closed ? "closed out" : `$${partState[s.shipment_id].remaining_cost.toFixed(2)} left · ${partState[s.shipment_id].sales.length} sale${partState[s.shipment_id].sales.length!==1?"s":""}`}
+                  </div>}
                 </div>
               </div>;
             })}
         </div>
       </div>
       )}
+
+      {/* Dec 14: partial sales */}
+      <div style={{marginBottom:14}}>
+        <label style={{display:"block",fontSize:11,fontWeight:600,color:G.muted,marginBottom:4,textTransform:"uppercase",letterSpacing:0.5}}>Item</label>
+        <input value={itemNote} onChange={e=>setItemNote(e.target.value)} placeholder="Which piece this was, e.g. 14K rope chain (of 3 items)"
+          style={{width:"100%",padding:"10px 12px",fontSize:14,border:`1px solid ${G.border}`,borderRadius:6,boxSizing:"border-box"}}/>
+      </div>
+      {linkedIds.length>0 && <div style={{marginBottom:16,padding:"12px 14px",border:`1px solid ${cbTooBig?G.red:G.border}`,borderRadius:8,background:"#FCFAF6"}}>
+        <div style={{display:"flex",alignItems:"flex-end",gap:14,flexWrap:"wrap"}}>
+          <div>
+            <label style={{display:"block",fontSize:11,fontWeight:600,color:G.muted,marginBottom:4,textTransform:"uppercase",letterSpacing:0.5}}>Cost basis ($)</label>
+            <input type="number" step="0.01" min="0" value={costBasis===null ? remainingCost.toFixed(2) : costBasis}
+              onChange={e=>setCostBasis(e.target.value)}
+              style={{width:140,padding:"10px 12px",fontSize:14,border:`1px solid ${cbTooBig?G.red:G.border}`,borderRadius:6}}/>
+          </div>
+          <div style={{fontSize:12,color:G.muted,paddingBottom:10}}>
+            of ${remainingCost.toFixed(2)} remaining cost
+            {costBasis!==null && <button type="button" onClick={()=>setCostBasis(null)} style={{marginLeft:8,background:"none",border:"none",color:G.gold,cursor:"pointer",fontSize:12,padding:0,textDecoration:"underline"}}>use all</button>}
+          </div>
+          <label style={{display:"flex",alignItems:"center",gap:8,fontSize:13,color:G.text,cursor:"pointer",paddingBottom:10}}>
+            <input type="checkbox" checked={closes} onChange={e=>{setClosesTouched(true);setClosesChecked(e.target.checked);}} style={{width:16,height:16}}/>
+            Closes out shipment
+          </label>
+        </div>
+        {cbTooBig && <div style={{fontSize:12,color:G.red,marginTop:6}}>More than the remaining cost.</div>}
+        <div style={{fontSize:12,color:G.text,marginTop:8}}>
+          Remaining after this sale: <b>${after.cost.toFixed(2)}</b> cost / <b>${after.appr.toFixed(2)}</b> appraised
+          {closes && after.cost>0.005 && <span style={{color:G.orange}}> — closing out leaves this unaccounted in inventory</span>}
+        </div>
+      </div>}
 
       <div style={{display:"flex",justifyContent:"flex-end",gap:10}}>
         <Btn v="ghost" onClick={onCancel} disabled={saving}>Cancel</Btn>
@@ -7312,6 +7488,7 @@ function InventoryTab({onOpenShipment}) {
             <span style={{display:"inline-flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
               {x.kind==="manual" ? <span style={{color:G.muted}}>—</span> : <Badge stage={x.stage} sm/>}
               {x.plan && chip("#F3EEFF",G.purple,invPlanLabel(x.plan).toUpperCase(),"Plan")}
+              {x.partial_sales>0 && chip("#FFF4E0",G.orange,`PARTIAL ×${x.partial_sales}`,`${x.partial_sales} sale row${x.partial_sales!==1?"s":""} recorded — Paid and Appraised show what's left`)}
             </span>
           </td>
           <td style={td}>{x.purchased?invMoney(x.paid):<span style={{color:G.muted}}>—</span>}</td>

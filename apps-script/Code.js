@@ -86,7 +86,11 @@ var COLS = {
   //   assumed margin % used to impute a cost. Blank = use the 20% default.
  SALES: [
     'sale_id','shipment_ids','buyer_name','amount','sale_date','notes','created_at','payment_method','margin_assumption','sale_type','manual_cost',
-    'expected_extra'   // sale rows only: revenue still expected later (auction/consignment back end)
+    'expected_extra',  // sale rows only: revenue still expected later (auction/consignment back end)
+    // Dec 14: partial sales. cost_basis = the part of the linked shipments' paid
+    // amount this row uses up; closes_shipment TRUE = nothing left to sell;
+    // item_note = which piece of the shipment this row was.
+    'cost_basis','closes_shipment','item_note'
   ]
 };
 
@@ -7039,11 +7043,159 @@ function getSales() {
   return sheetToObjects(sheet);
 }
 
-function addSale(data) {
+// ── Partial sales (Dec 14) ─────────────────────────────────────────────────
+// A shipment can have any number of Sales rows. Each row's cost_basis is the
+// part of its linked shipments' paid amount (purchase_price) that row uses up;
+// a row naming several shipments (a bundle) splits its cost_basis across them
+// in proportion to what each was paid. A row with no cost_basis yet (before
+// migrateSalesCostBasis) uses up the whole paid amount and closes the shipment,
+// which is what any sale row meant before.
+
+function _saleIds(sale) {
+  return String(sale.shipment_ids || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+}
+function _saleNum(v) { var n = parseFloat(String(v === undefined || v === null ? '' : v).replace(/[^0-9.\-]/g, '')); return isNaN(n) ? null : n; }
+function _saleTrue(v) { return v === true || /^(true|yes|1)$/i.test(String(v || '').trim()); }
+function _r2(n) { return Math.round(n * 100) / 100; }
+
+// shipment_id → { sales:[...], sold_amount, cost_consumed, closed, remaining_cost, remaining_appraised, paid, appraised }
+// `sales` / `shipById` preloaded; `excludeSaleId` leaves one row out (editing it).
+function _salesStateIndex(sales, shipById, excludeSaleId) {
+  var out = {};
+  function st(id) {
+    if (!out[id]) {
+      var s = shipById[id] || {};
+      out[id] = { sales: [], sold_amount: 0, cost_consumed: 0, closed: false,
+                  paid: parseFloat(s.purchase_price) || 0, appraised: parseFloat(s.appraised_value) || 0 };
+    }
+    return out[id];
+  }
+  sales.forEach(function (sale) {
+    if (excludeSaleId && sale.sale_id === excludeSaleId) return;
+    var ids = _saleIds(sale);
+    if (!ids.length) return;
+    // A bundle's cost_basis is split by what each shipment still had left when
+    // this row was recorded (rows are taken in sheet order); by paid if none.
+    var leftOf = function (id) { return Math.max(0, st(id).paid - st(id).cost_consumed); };
+    var leftTotal = ids.reduce(function (t, id) { return t + leftOf(id); }, 0);
+    var paidTotal = ids.reduce(function (t, id) { return t + st(id).paid; }, 0);
+    var cb = _saleNum(sale.cost_basis);
+    var legacy = cb === null;   // pre-migration row: whole shipment, closed
+    var amt = _saleNum(sale.amount) || 0;
+    var shares = {};
+    ids.forEach(function (id) {
+      shares[id] = leftTotal > 0 ? leftOf(id) / leftTotal : (paidTotal > 0 ? st(id).paid / paidTotal : 1 / ids.length);
+    });
+    ids.forEach(function (id) {
+      var x = st(id);
+      var share = shares[id];
+      x.sales.push({ sale_id: sale.sale_id, sale_type: sale.sale_type || 'sale', amount: amt, cost_basis: legacy ? '' : cb,
+                     closes_shipment: legacy || _saleTrue(sale.closes_shipment), item_note: sale.item_note || '',
+                     sale_date: sale.sale_date || '', buyer_name: sale.buyer_name || '', bundle_size: ids.length });
+      x.sold_amount += amt * share;
+      x.cost_consumed += legacy ? x.paid : cb * share;
+      if (legacy || _saleTrue(sale.closes_shipment)) x.closed = true;
+    });
+  });
+  Object.keys(out).forEach(function (id) {
+    var x = out[id];
+    x.remaining_cost = _r2(Math.max(0, x.paid - x.cost_consumed));
+    x.remaining_appraised = x.paid > 0 ? _r2(Math.max(0, x.appraised * (x.remaining_cost / x.paid)))
+                                       : (x.cost_consumed > 0 ? 0 : x.appraised);
+    x.sold_amount = _r2(x.sold_amount); x.cost_consumed = _r2(x.cost_consumed);
+  });
+  return out;
+}
+
+function _salesShipById() {
+  var m = {};
+  sheetToObjects(SpreadsheetApp.openById(SHEET_ID).getSheetByName(TAB.SHIPMENTS)).forEach(function (s) { if (s.shipment_id) m[s.shipment_id] = s; });
+  return m;
+}
+
+function shipmentSaleState(shipmentId) {
+  var shipById = _salesShipById();
+  var idx = _salesStateIndex(getSales(), shipById);
+  var s = shipById[shipmentId] || {};
+  var x = idx[shipmentId] || { sales: [], sold_amount: 0, cost_consumed: 0, closed: false,
+                               paid: parseFloat(s.purchase_price) || 0, appraised: parseFloat(s.appraised_value) || 0 };
+  if (!idx[shipmentId]) { x.remaining_cost = x.paid; x.remaining_appraised = x.appraised; }
+  return x;
+}
+
+// Defaults + validation for cost_basis / closes_shipment on a linked row.
+// Returns { fields } or { error }.
+function _saleCostFields(data, excludeSaleId) {
+  var ids = _saleIds({ shipment_ids: Array.isArray(data.shipment_ids) ? data.shipment_ids.join(',') : data.shipment_ids });
+  if (!ids.length) return { fields: {} };   // unlinked (refiner/bulk): cost stays manual_cost / imputed
+  var shipById = _salesShipById();
+  var idx = _salesStateIndex(getSales(), shipById, excludeSaleId);
+  var remaining = 0;
+  ids.forEach(function (id) {
+    var s = shipById[id] || {};
+    remaining += idx[id] ? idx[id].remaining_cost : (parseFloat(s.purchase_price) || 0);
+  });
+  remaining = _r2(remaining);
+  var given = _saleNum(data.cost_basis);
+  var cb = given === null ? remaining : _r2(given);
+  if (cb < 0) return { error: 'cost_basis cannot be negative' };
+  if (cb > remaining + 0.005) return { error: 'cost_basis $' + cb.toFixed(2) + ' is more than the remaining cost $' + remaining.toFixed(2) };
+  var hasCloses = data.closes_shipment !== undefined && data.closes_shipment !== null && String(data.closes_shipment).trim() !== '';
+  var closes = hasCloses ? _saleTrue(data.closes_shipment) : (cb >= remaining - 0.005);
+  return { fields: { cost_basis: cb, closes_shipment: closes ? 'TRUE' : 'FALSE' } };
+}
+
+// recordSale: one Sales row. Any number of rows may name the same shipment.
+function recordSale(data) {
+  try {
+    data = data || {};
+    var cf = _saleCostFields(data, null);
+    if (cf.error) return { success: false, error: cf.error };
+    var merged = {};
+    Object.keys(data).forEach(function (k) { merged[k] = data[k]; });
+    Object.keys(cf.fields).forEach(function (k) { merged[k] = cf.fields[k]; });
+    return _appendSaleRow(merged);
+  } catch (err) {
+    return { success: false, error: err.toString() };
+  }
+}
+
+// MIGRATION (Dec 14): every linked Sales row with a blank cost_basis gets
+// cost_basis = its shipments' paid amount and closes_shipment = TRUE — exactly
+// what the row meant before partial sales. Unlinked rows (refiner/bulk) are
+// left alone: they have no shipment paid amount. Idempotent.
+function migrateSalesCostBasis() {
+  var sheet = _ensureSalesTab();
+  var data = sheet.getDataRange().getValues();
+  var h = data[0];
+  var iIds = h.indexOf('shipment_ids'), iCb = h.indexOf('cost_basis'), iCl = h.indexOf('closes_shipment');
+  if (iIds < 0 || iCb < 0 || iCl < 0) throw new Error('Sales columns missing');
+  var shipById = _salesShipById();
+  var updated = 0, skippedUnlinked = 0, alreadySet = 0;
+  for (var r = 1; r < data.length; r++) {
+    if (String(data[r][iCb]).trim() !== '') { alreadySet++; continue; }
+    var ids = _saleIds({ shipment_ids: data[r][iIds] });
+    if (!ids.length) { skippedUnlinked++; continue; }
+    var paid = ids.reduce(function (t, id) { return t + (parseFloat((shipById[id] || {}).purchase_price) || 0); }, 0);
+    sheet.getRange(r + 1, iCb + 1).setValue(_r2(paid));
+    sheet.getRange(r + 1, iCl + 1).setValue('TRUE');
+    updated++;
+  }
+  var summary = { updated: updated, already_set: alreadySet, skipped_unlinked: skippedUnlinked, total_rows: data.length - 1 };
+  Logger.log('migrateSalesCostBasis: ' + JSON.stringify(summary));
+  return summary;
+}
+
+function addSale(data) { return recordSale(data); }
+
+function _appendSaleRow(data) {
   try {
     var sheet = _ensureSalesTab();
     var saleId = nextId(sheet, 'SALE-', 0);
-    var row = COLS.SALES.map(function(col) {
+    // Dec 14: by the live header row, not COLS.SALES order — columns appended
+    // to an existing tab land wherever the tab has them.
+    var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    var row = headers.map(function(col) {
       if (col === 'sale_id')    return saleId;
       if (col === 'created_at') return new Date().toISOString();
       // Normalize shipment_ids (accept array or comma-string)
@@ -7069,6 +7221,21 @@ function updateSale(saleId, updates) {
     var idIdx = headers.indexOf('sale_id');
     for (var r = 1; r < data.length; r++) {
       if (data[r][idIdx] === saleId) {
+        // Dec 14: re-check cost_basis against what the OTHER rows left, when
+        // the edit touches cost or links.
+        updates = updates || {};
+        if (updates.cost_basis !== undefined || updates.shipment_ids !== undefined || updates.closes_shipment !== undefined) {
+          var cur = {};
+          headers.forEach(function (hh, i) { cur[hh] = data[r][i]; });
+          var probe = {
+            shipment_ids: updates.shipment_ids !== undefined ? updates.shipment_ids : cur.shipment_ids,
+            cost_basis: updates.cost_basis !== undefined ? updates.cost_basis : cur.cost_basis,
+            closes_shipment: updates.closes_shipment !== undefined ? updates.closes_shipment : cur.closes_shipment,
+          };
+          var cf = _saleCostFields(probe, saleId);
+          if (cf.error) return { success: false, error: cf.error };
+          Object.keys(cf.fields).forEach(function (k) { updates[k] = cf.fields[k]; });
+        }
         Object.keys(updates).forEach(function(key) {
           var col = headers.indexOf(key);
           if (col >= 0) {

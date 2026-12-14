@@ -701,8 +701,9 @@ function getMarketingRoi(parsed) {
   }).sort(function (a, b) { return (b.all.spend || 0) - (a.all.spend || 0) || b.all.regs - a.all.regs; });
 
   // Inventory on hand, live. getInventoryByBin is the one definition of what
-  // we're holding — owned, no Sales link, non-blank bin — so this reads its
-  // summary rather than repeating the rules and drifting from the tab.
+  // we're holding — owned, not closed out by a sale, non-blank bin — so this
+  // reads its summary rather than repeating the rules and drifting from the tab.
+  // Dec 14: a partly sold shipment counts at its remaining_appraised there.
   var invValue = 0, invCount = 0;
   try {
     var invRes = getInventoryByBin();

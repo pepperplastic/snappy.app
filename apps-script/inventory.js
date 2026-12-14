@@ -9,9 +9,12 @@
 //  A BIN IS THE TEST. A shipment with no bin is not inventory, bought or not:
 //  a blank bin on something we own means it was cleared to the refiner.
 //
-//  SOLD = any Sales row that names the shipment in shipment_ids, whatever its
-//  sale_type. A refiner lot with no ids named can't release anything, so its
-//  items stay listed until they're linked.
+//  SOLD = CLOSED (Dec 14): a Sales row naming the shipment with
+//  closes_shipment TRUE (rows from before partial sales count as closing).
+//  A shipment with only partial sales stays, at its remaining cost and
+//  remaining appraised, with partial_sales = its count of sale rows. A refiner
+//  lot with no ids named can't release anything, so its items stay listed
+//  until they're linked.
 //
 //  The FL 538 hold runs from the purchase date (purchased_at, stamped when a
 //  shipment reaches pending_payment — see the stampMap in updateShipment).
@@ -85,17 +88,19 @@ function _invBinSort(a, b) {
 function getInventoryByBin() {
   var ss = SpreadsheetApp.openById(SHEET_ID);
 
-  // ── Sold: every shipment id any Sales row points at ──
-  var sold = {};
+  var shipSheet = ss.getSheetByName(TAB.SHIPMENTS);
+  var shipRows = sheetToObjects(shipSheet);
+
+  // ── Dec 14: closed, not merely sold. A shipment leaves inventory when a
+  //    Sales row closes it out (shipmentSaleState / _salesStateIndex in
+  //    Code.gs); one with partial sales stays, at its remaining cost/appraised.
+  var saleState = {};
   try {
     var salesSheet = ss.getSheetByName(TAB.SALES);
     if (salesSheet) {
-      sheetToObjects(salesSheet).forEach(function (sale) {
-        String(sale.shipment_ids || '').split(',').forEach(function (id) {
-          id = id.trim();
-          if (id) sold[id] = true;
-        });
-      });
+      var shipById = {};
+      shipRows.forEach(function (s) { if (s.shipment_id) shipById[s.shipment_id] = s; });
+      saleState = _salesStateIndex(sheetToObjects(salesSheet), shipById);
     }
   } catch (e) { Logger.log('getInventoryByBin: sales read failed — ' + e); }
 
@@ -104,8 +109,7 @@ function getInventoryByBin() {
     if (c.customer_id) custName[c.customer_id] = String(c.name || '').trim() || String(c.email || '');
   });
 
-  var shipSheet = ss.getSheetByName(TAB.SHIPMENTS);
-  var headers = shipSheet.getDataRange().getValues()[0];
+  var headers = shipSheet.getRange(1, 1, 1, shipSheet.getLastColumn()).getValues()[0];
   var binCol = _invBinColumn(headers);
   if (!binCol) return { success: false, error: 'no bin column found on the Shipments sheet' };
 
@@ -117,9 +121,11 @@ function getInventoryByBin() {
                   // shipment totals above so nothing shipment-based moves.
                   manual_count: 0, manual_cost: 0, manual_appraised: 0 };
 
-  sheetToObjects(shipSheet).forEach(function (s) {
+  shipRows.forEach(function (s) {
     var id = String(s.shipment_id || '');
-    if (!id || sold[id]) return;
+    var ss8 = saleState[id];
+    if (!id || (ss8 && ss8.closed)) return;
+    var partialSales = ss8 ? ss8.sales.length : 0;
     var stage = String(s.stage || '').toLowerCase().trim();
     var purchased = INV_PURCHASED_STAGES.indexOf(stage) !== -1;
     var bin = _invBinKey(s[binCol]);
@@ -133,6 +139,11 @@ function getInventoryByBin() {
     var holdClears = paidDate ? new Date(paidDate.getTime() + INV_HOLD_DAYS * 86400000) : null;
     var paid = purchased ? (parseFloat(s.purchase_price) || 0) : 0;
     var appraised = parseFloat(s.appraised_value) || 0;
+    // Partly sold: what's left of it, not the whole shipment.
+    if (partialSales) {
+      if (purchased) paid = ss8.remaining_cost;
+      appraised = ss8.remaining_appraised;
+    }
     var ready = !!(purchased && holdClears && holdClears <= now);
     var holdDaysLeft = (purchased && holdClears) ? Math.max(0, Math.ceil((holdClears.getTime() - now.getTime()) / 86400000)) : null;
 
@@ -156,6 +167,7 @@ function getInventoryByBin() {
       listed_at: _invIso(_invDate(s.listed_at)),
       listed_url: String(s.listed_url || '').trim(),
       plan: String(s.plan || '').trim(),
+      partial_sales: partialSales,   // Dec 14: count of sale rows on an open shipment (0 = none)
     });
 
     if (purchased) {
