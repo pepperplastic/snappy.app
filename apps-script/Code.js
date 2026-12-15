@@ -879,7 +879,7 @@ function doGet(e) {
   var action = (e && e.parameter && e.parameter.action) || '';
 
   var READ_ACTIONS = ['getCustomers','getShipments','getShipmentsLite',
-    'getShipmentAttribution','getContactLog','getLatestInspectionNote','getPhotos','getSales'];
+    'getShipmentAttribution','getContactLog','getLatestInspectionNote','getPhotos','getSales','funnel_by_day'];
   if (READ_ACTIONS.indexOf(action) !== -1) {
     var key = (e && e.parameter && e.parameter.key) || '';
     if (!CRM_SECRET_KEY || key !== CRM_SECRET_KEY) {
@@ -897,6 +897,7 @@ function doGet(e) {
   if (action === 'getLatestInspectionNote') return jsonResponse(getLatestInspectionNote(e.parameter.shipment_id || null));
   if (action === 'getPhotos')    return jsonResponse(getPhotos(e.parameter.shipment_id || null));
   if (action === 'getSales')     return jsonResponse({ success: true, sales: getSales() });
+  if (action === 'funnel_by_day') return jsonResponse(funnelByDay(e.parameter));   // arrivals.gs
 
   return ContentService
     .createTextOutput(JSON.stringify({ status: 'ok' }))

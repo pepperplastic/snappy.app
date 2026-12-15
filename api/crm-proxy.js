@@ -55,6 +55,7 @@ const READ_ACTIONS = new Set([
   'getPhotos',
   'getSales',
   'crm_leads',
+  'funnel_by_day',
 ]);
 
 // doPost falls through to handleLeadIngestion for unknown actions, so an

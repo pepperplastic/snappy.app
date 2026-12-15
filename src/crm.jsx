@@ -7110,6 +7110,91 @@ function MarketingTab() {
         </div>
       )}
     </>}
+
+    <FunnelSection/>
+  </div>;
+}
+
+// Dec 14: Funnel — funnelByStep's per-day counts (read route funnel_by_day,
+// cached 10 min server-side like ROI). Day = ET date of the estimate; lead
+// onward is that day's cohort followed to today.
+const FUNNEL_SINCE = "2026-11-19";
+function etToday(){ return new Date().toLocaleDateString("en-CA",{timeZone:"America/New_York"}); }
+function dayDiff(a,b){ return Math.round((new Date(b+"T12:00:00Z")-new Date(a+"T12:00:00Z"))/86400000); }
+function FunnelSection(){
+  const [preset,setPreset] = useSticky("snappy_mkt_funnel_preset","14d");
+  const [cFrom,setCFrom]   = useState(FUNNEL_SINCE);
+  const [cTo,setCTo]       = useState(etToday());
+  const [data,setData]     = useState(null);
+  const [loading,setLoading] = useState(false);
+  const [err,setErr]       = useState("");
+
+  const today = etToday();
+  const from = preset==="7d" ? null : preset==="14d" ? null : preset==="since" ? FUNNEL_SINCE : cFrom;
+  const to   = preset==="custom" ? cTo : today;
+  const days = preset==="7d" ? 7 : preset==="14d" ? 14 : Math.max(1, dayDiff(from, today)+1);
+
+  const load = useCallback(async (nocache=false)=>{
+    setLoading(true); setErr("");
+    try{
+      const r = await apiFetch({action:"funnel_by_day", days, ...(nocache?{nocache:1}:{})});
+      if(r && r.success) setData(r); else setErr((r&&(r.error||r.message))||"Couldn't load funnel");
+    }catch(e){ setErr(e.message||String(e)); }
+    setLoading(false);
+  },[days]);
+  useEffect(()=>{ load(); },[load]);
+
+  const rows = (data?.rows||[])
+    .filter(r=>(!from || r.day>=from) && r.day<=to)
+    .sort((a,b)=>a.day<b.day?1:-1);
+  const K = ["est","gate","lead","ship","scan","arr","buy","purchase_total"];
+  const tot = {}; K.forEach(k=>tot[k]=rows.reduce((t,r)=>t+(Number(r[k])||0),0));
+  const n = v => v ? v : "";
+  const pc = (a,b) => (a && b) ? Math.round(a/b*100)+"%" : "";
+  const per = (a,b) => (a && b) ? "$"+Math.round(a/b).toLocaleString() : "";
+  const th = {padding:"8px 10px",textAlign:"right",fontSize:11,color:G.muted,fontWeight:700,letterSpacing:"0.05em",textTransform:"uppercase"};
+  const td = {padding:"7px 10px",textAlign:"right",fontSize:13,borderTop:`1px solid ${G.border}`};
+  const line = (r, foot) => {
+    const st = foot ? {...td,fontWeight:700,borderTop:`2px solid ${G.border}`,background:G.bg} : td;
+    return <tr key={foot?"total":r.day}>
+      <td style={{...st,textAlign:"left"}}>{foot?"Total":r.day}</td>
+      {["est","gate","lead","ship","scan","arr","buy"].map(k=><td key={k} style={st}>{n(r[k])}</td>)}
+      <td style={st}>{pc(r.lead,r.est)}</td>
+      <td style={st}>{pc(r.ship,r.est)}</td>
+      <td style={st}>{pc(r.buy,r.arr)}</td>
+      <td style={st}>{per(r.purchase_total,r.buy)}</td>
+    </tr>;
+  };
+  const pBtn = (id,label) => <button key={id} onClick={()=>setPreset(id)} style={{padding:"4px 10px",fontSize:12,borderRadius:6,cursor:"pointer",
+    border:`1px solid ${preset===id?G.gold:G.border}`,background:preset===id?"#FFF8EE":"#fff",color:preset===id?G.gold:G.text,fontWeight:preset===id?700:400}}>{label}</button>;
+
+  return <div style={{marginTop:28}}>
+    <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10,flexWrap:"wrap"}}>
+      <h3 style={{margin:0,fontSize:17,color:G.text,marginRight:8}}>Funnel</h3>
+      {pBtn("7d","7d")}{pBtn("14d","14d")}{pBtn("since","Since 11/19")}{pBtn("custom","Custom")}
+      {preset==="custom" && <>
+        <input type="date" value={cFrom} max={cTo} onChange={e=>e.target.value&&setCFrom(e.target.value)} style={{fontSize:12,padding:"3px 6px"}}/>
+        <span style={{fontSize:12,color:G.muted}}>to</span>
+        <input type="date" value={cTo} min={cFrom} max={today} onChange={e=>e.target.value&&setCTo(e.target.value)} style={{fontSize:12,padding:"3px 6px"}}/>
+      </>}
+      <div style={{flex:1}}/>
+      {data?.cached && <span style={{fontSize:11,color:G.muted}}>cached</span>}
+      <Btn v="ghost" small onClick={()=>load(true)} disabled={loading}>{loading?"…":"⟳ Refresh"}</Btn>
+    </div>
+    {err && <div style={{color:G.red,fontSize:13,marginBottom:8}}>{err}</div>}
+    <div style={{background:"#fff",border:`1px solid ${G.border}`,borderRadius:10,overflowX:"auto"}}>
+      <table style={{width:"100%",borderCollapse:"collapse"}}>
+        <thead><tr>
+          <th style={{...th,textAlign:"left"}}>Day</th>
+          {["est","gate","lead","ship","scan","arr","buy","lead%","ship%","buy%","$/buy"].map(h=><th key={h} style={th}>{h}</th>)}
+        </tr></thead>
+        <tbody>
+          {!data && loading && <tr><td colSpan={12} style={{...td,textAlign:"center",color:G.muted}}>Loading…</td></tr>}
+          {rows.map(r=>line(r,false))}
+          {rows.length>0 && line(tot,true)}
+        </tbody>
+      </table>
+    </div>
   </div>;
 }
 

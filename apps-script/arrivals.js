@@ -351,7 +351,9 @@ function handleFunnelMark(p) {
   return { success: true };
 }
 
-function funnelByStep(daysBack) {
+// opts.rows (Dec 14): skip the log report and return per-day rows for the
+// CRM Funnel table (funnel_by_day). Same counting either way.
+function funnelByStep(daysBack, opts) {
   daysBack = (parseInt(daysBack, 10) > 0) ? parseInt(daysBack, 10) : 30;
   var ss = SpreadsheetApp.openById(SHEET_ID);
   var TZ = 'America/New_York';
@@ -374,7 +376,7 @@ function funnelByStep(daysBack) {
     var k = dayKey(new Date(Date.now() - i * H24));
     if (byDay[k]) continue;
     days.push(k);
-    byDay[k] = { est: 0, estB: 0, gate: {}, gateAnon: 0, form: {}, lead: 0, ship: 0, scan: 0, arr: 0, buy: 0 };
+    byDay[k] = { est: 0, estB: 0, gate: {}, gateAnon: 0, form: {}, lead: 0, ship: 0, scan: 0, arr: 0, buy: 0, paid: 0 };
   }
   var firstDay = days[0];
   var byBucket = {};
@@ -488,7 +490,7 @@ function funnelByStep(daysBack) {
       var next = list[idx + 1] || null;
       D.lead++;
 
-      var shipAt = null, scan = false, arr = false, buy = false, est = p.est;
+      var shipAt = null, scan = false, arr = false, buy = false, est = p.est, paid = 0;
       p.ships.forEach(function (s) {
         var c = toDate(s.created_at) || p.at;
         if (!shipAt || c < shipAt) shipAt = c;
@@ -499,7 +501,10 @@ function funnelByStep(daysBack) {
         if (stat) statusScans++;
         if (stat || a) scan = true;
         if (a) arr = true;
-        if (st !== 'returned' && (ARR_PURCHASED.indexOf(st) !== -1 || s.purchased_at || s.paid_at)) buy = true;
+        if (st !== 'returned' && (ARR_PURCHASED.indexOf(st) !== -1 || s.purchased_at || s.paid_at)) {
+          buy = true;
+          paid += parseFloat(String(s.purchase_price || '').replace(/[^0-9.\-]/g, '')) || 0;
+        }
       });
       (addrAt[e] || []).forEach(function (t) {
         if (t.getTime() >= p.at.getTime() - 60000 && (!next || t.getTime() < next.at.getTime() - 60000) && (!shipAt || t < shipAt)) shipAt = t;
@@ -510,7 +515,7 @@ function funnelByStep(daysBack) {
       if (shipAt) { D.ship++; B.ship++; }
       if (scan) D.scan++;
       if (arr) { D.arr++; B.arr++; }
-      if (buy) { D.buy++; B.buy++; }
+      if (buy) { D.buy++; B.buy++; D.paid += paid; }
 
       // No shipping step within 24h of the lead form.
       if (shipAt && shipAt.getTime() - p.at.getTime() <= H24) return;
@@ -531,6 +536,14 @@ function funnelByStep(daysBack) {
       if (arr) fu.laterArr++;
     });
   });
+
+  if (opts && opts.rows) {
+    return days.map(function (k) {
+      var D = byDay[k];
+      return { day: k, est: D.est, gate: Object.keys(D.gate).length + D.gateAnon, lead: D.lead, ship: D.ship,
+               scan: D.scan, arr: D.arr, buy: D.buy, purchase_total: Math.round(D.paid * 100) / 100 };
+    });
+  }
 
   // ── Print ──
   var cols = ['est', 'gate', 'form', 'lead', 'ship', 'scan', 'arr', 'buy'];
@@ -602,6 +615,22 @@ function funnelByStep(daysBack) {
   Logger.log('only meaningful from then on. SCAN uses tracking_status / inbound_status where present (' + statusScans +
              ' shipment(s) had one); otherwise an arrival counts as a scan.');
   return { days: daysBack, totals: tot, buckets: byBucket, shipments: recon, noShipLeads: fu };
+}
+
+
+// CRM read route funnel_by_day (Dec 14): funnelByStep's per-day rows,
+// cached 10 minutes like getMarketingRoi. days = window ending today (ET).
+function funnelByDay(params) {
+  var days = Math.min(400, Math.max(1, parseInt(params && params.days, 10) || 14));
+  var cache = CacheService.getScriptCache();
+  var key = 'FUNNEL_DAY|' + days;
+  if (!(params && params.nocache)) {
+    var hit = cache.get(key);
+    if (hit) { var o = JSON.parse(hit); o.cached = true; return o; }
+  }
+  var out = { success: true, days: days, rows: funnelByStep(days, { rows: true }), generated_at: new Date().toISOString() };
+  try { cache.put(key, JSON.stringify(out), 600); } catch (e) {}
+  return out;
 }
 
 
