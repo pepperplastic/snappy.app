@@ -1857,7 +1857,7 @@ function appraisedBlank(s){ return !String((s && s.appraised_value) ?? "").trim(
 // Margin and Net across the ROI and Marketing tabs are appraised_value − paid,
 // so a purchase with no appraisal drags every number that reads it. This catches
 // it at the one moment the information is in front of you.
-function AppraisedValuePromptModal({shipment, photos, logs, onSaved, onSkip}) {
+function AppraisedValuePromptModal({shipment, photos, logs, onSaved, onSkip, onSuggested}) {
   const suggested = inspectionItemSum(shipment.inspection_json);
   const existing = appraisedBlank(shipment) ? null : String(shipment.appraised_value).replace(/[^0-9.]/g,"");
   const draft = useDraft(shipment.shipment_id, "appraised", existing!==null ? existing : suggested!==null ? String(suggested) : "", v=>String(v??"").trim()==="");
@@ -1872,30 +1872,9 @@ function AppraisedValuePromptModal({shipment, photos, logs, onSaved, onSkip}) {
   async function fetchSuggestion() {
     setAiState("loading");
     try {
-      const manifest = Array.isArray(shipment.item_manifest) && shipment.item_manifest.length
-        ? shipment.item_manifest.map(it=>({name:it.name||"", price:it.price||""}))
-        : (shipment.item ? [{name:shipment.item, price:shipment.estimate||""}] : []);
-      // The most recent inspection note is the input; the structured
-      // Inspection items stand in only when there is no note at all.
-      const note = latestInspectionNote(logs, shipment.shipment_id);
-      const noteText = note ? inspectionNoteText(note).trim() : "";
-      const inspectionNotes = noteText ? [noteText] : inspectionItemsAsNotes(shipment.inspection_json);
-      setAiSource(noteText
-        ? "inspection note"+(note.timestamp?" "+new Date(note.timestamp).toLocaleDateString():"")
-        : inspectionNotes.length ? "inspection items" : "");
-      const r = await fetch("/api/analyze", {
-        method:"POST", headers:{"Content-Type":"application/json"},
-        body: JSON.stringify({
-          mode:"appraise",
-          photos:(photos||[]).map(p=>p.drive_url).filter(Boolean),
-          inspection_notes:inspectionNotes,
-          manifest,
-        })
-      });
-      if (!r.ok) throw new Error("HTTP "+r.status);
-      const d = await r.json();
-      if (!d || typeof d.value!=="number") throw new Error("bad response");
-      setAi(d); setAiState("ok");
+      const {d, source} = await fetchAppraisal(shipment, photos, logs);
+      setAiSource(source); setAi(d); setAiState("ok");
+      onSuggested&&onSuggested(d);
     } catch(e) { setAi(null); setAiState("error"); }
   }
   useEffect(()=>{ fetchSuggestion(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ },[shipment.shipment_id]);
@@ -2545,6 +2524,233 @@ function ShipmentSales({shipment, allShipments}) {
   </div>;
 }
 
+// ══════════════════════════════════════════════════════════
+// ITEMS (Dec 26) — item-level inventory on the shipment card
+//  Backend: apps-script/items.js. Nothing here is typed: amounts move by
+//  buttons, everything else is picked, and defaults come from the inspection
+//  note and the paid amount. A shipment with no items counts as one item.
+// ══════════════════════════════════════════════════════════
+const ITEM_CHANNELS = [["gold_scrap","Gold scrap"],["scrap","Scrap"],["retail","Retail"],["keep","Keep"],["unsorted","Unsorted"]];
+const itemChannelLabel = c => (ITEM_CHANNELS.find(([v])=>v===c)||[])[1] || "Unsorted";
+const ITEM_METALS = ["","gold","silver","platinum","plated","other"];
+const ITEM_KARATS = ["","10","14","18","22","24","925","950"];
+const ITEM_LIVE = ["inspected","on_hold","ready"];
+const ITEM_STAGES = ["received","inspected","pending_response","pending_payment","pending_leadsonline","complete","returned"];
+const ITEM_STATUS_COLOR = {inspected:G.muted, on_hold:G.orange, ready:G.green, returned:G.red};
+const itemNum = v => { const n=parseFloat(String(v??"").replace(/[^0-9.-]/g,"")); return isNaN(n)?0:n; };
+const itemMoney = n => (n<0?"-$":"$")+Math.abs(n).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+const itemCents = v => Math.round(itemNum(v)*100);
+const liveItems = items => (items||[]).filter(x=>ITEM_LIVE.includes(x.status));
+
+// Same split as itmAllocate in items.js, in cents: by weight, always summing to
+// total; a zero weight gets 0; all-zero weights split evenly.
+function allocateCents(total, weights){
+  let w=weights.map(x=>Math.max(0,itemNum(x))), sum=w.reduce((a,b)=>a+b,0);
+  if(!(sum>0)){ w=w.map(()=>1); sum=w.length; }
+  const parts=w.map((x,i)=>{ const raw=total*x/sum; return {i,c:Math.floor(raw),f:raw-Math.floor(raw),w:x}; });
+  const left=total-parts.reduce((a,p)=>a+p.c,0);
+  parts.filter(p=>p.w>0).sort((a,b)=>b.f-a.f||b.w-a.w).slice(0,left).forEach(p=>{ p.c++; });
+  return parts.map(p=>p.c);
+}
+// A channel already set (by hand or from the plan) wins; otherwise by metal.
+function defaultChannel(x){
+  if(x.channel && x.channel!=="unsorted") return x.channel;
+  if(x.metal==="gold") return "gold_scrap";
+  return x.metal ? "scrap" : "unsorted";
+}
+// Paid, less anything that already left with items in a lot or sold.
+function paidCentsFor(shipment, items){
+  const gone=(items||[]).filter(x=>!ITEM_LIVE.includes(x.status)&&x.status!=="returned");
+  return Math.max(0, itemCents(shipment.purchase_price)-gone.reduce((t,x)=>t+itemCents(x.cost),0));
+}
+
+// − / + buttons around an amount held in hundredths.
+function StepAmount({value, onChange, steps, format, children}){
+  const b=(d,label)=><button key={label} onClick={()=>onChange(Math.max(0,value+d))} style={{padding:"3px 7px",fontSize:11,fontWeight:600,border:`1px solid ${G.border}`,borderRadius:5,background:"#fff",color:G.text,cursor:"pointer"}}>{label}</button>;
+  return <span style={{display:"inline-flex",alignItems:"center",gap:4,flexWrap:"wrap"}}>
+    {[...steps].reverse().map(s=>b(-s,"−"+s/100))}
+    <strong style={{minWidth:76,textAlign:"center",fontSize:13,color:G.text}}>{format(value)}</strong>
+    {steps.map(s=>b(s,"+"+s/100))}
+    {children}
+  </span>;
+}
+const itemSelectStyle = {padding:"5px 8px",fontSize:12,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff"};
+function ChannelSelect({value,onChange}){
+  return <select value={value} onChange={e=>onChange(e.target.value)} style={itemSelectStyle}>
+    {ITEM_CHANNELS.map(([v,l])=><option key={v} value={v}>{l}</option>)}
+  </select>;
+}
+
+// Mark Paid confirm (mode "paid") and the later cost editor (mode "adjust").
+function ItemCostsModal({shipment, items, mode, warning, onConfirm, onClose}){
+  const live=liveItems(items);
+  const paid=paidCentsFor(shipment, items);
+  const suggested=()=>allocateCents(paid, live.map(x=>x.est_value));
+  const [costs,setCosts]=useState(()=>mode==="paid"?suggested():live.map(x=>itemCents(x.cost)));
+  const [channels,setChannels]=useState(()=>live.map(x=>mode==="paid"?defaultChannel(x):(x.channel||"unsorted")));
+  const [saving,setSaving]=useState(false);
+  const [error,setError]=useState("");
+  const remainder=paid-costs.reduce((a,b)=>a+b,0);
+  const setAt=(set,i,v)=>set(p=>p.map((x,j)=>j===i?v:x));
+  const mini={background:"none",border:"none",padding:"0 4px",fontSize:11,color:G.blue,cursor:"pointer",textDecoration:"underline"};
+  async function confirmCosts(){
+    if(remainder!==0||saving) return;
+    setSaving(true); setError("");
+    const err=await onConfirm(live.map((x,i)=>({item_id:x.item_id, cost:costs[i]/100, channel:channels[i]})));
+    if(err){ setError(err); setSaving(false); }
+  }
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center"}} onClick={e=>e.target===e.currentTarget&&!saving&&onClose()}>
+    <div style={{background:"#fff",borderRadius:12,width:"min(640px,95vw)",maxHeight:"90vh",overflow:"auto",padding:24,boxShadow:"0 20px 60px rgba(0,0,0,0.25)"}}>
+      <div style={{display:"flex",alignItems:"flex-start",gap:10}}>
+        <div style={{flex:1}}>
+          <div style={{fontWeight:700,fontSize:17,color:G.text}}>{mode==="paid"?"Mark paid":"Adjust item costs"} · {itemMoney(paid/100)}</div>
+          <div style={{fontSize:12,color:G.muted,marginTop:3}}>Paid amount split across {live.length} item{live.length!==1?"s":""} by estimated value.</div>
+        </div>
+        <Btn v="ghost" small disabled={saving} onClick={onClose}>✕</Btn>
+      </div>
+      {warning&&<div style={{marginTop:12,background:"#FFF4E0",border:`1px solid ${G.orange}44`,borderRadius:8,padding:"8px 12px",fontSize:12,color:G.text}}>⚠ {warning}</div>}
+      <div style={{marginTop:14,display:"flex",flexDirection:"column",gap:10}}>
+        {live.map((x,i)=><div key={x.item_id} style={{border:`1px solid ${G.border}`,borderRadius:8,padding:"10px 12px"}}>
+          <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+            <span style={{flex:1,minWidth:140,fontSize:13,fontWeight:600,color:G.text}}>{x.description}</span>
+            <span style={{fontSize:11,color:G.muted}}>{itemSpec(x)}{itemNum(x.est_value)>0?` · est. ${itemMoney(itemNum(x.est_value))}`:" · no est. value"}</span>
+          </div>
+          <div style={{display:"flex",alignItems:"center",gap:10,marginTop:8,flexWrap:"wrap"}}>
+            <StepAmount value={costs[i]} onChange={v=>setAt(setCosts,i,v)} steps={[100,1000,10000]} format={v=>itemMoney(v/100)}>
+              <button style={mini} onClick={()=>setAt(setCosts,i,0)}>$0</button>
+              {remainder!==0&&costs[i]+remainder>=0&&<button style={mini} onClick={()=>setAt(setCosts,i,costs[i]+remainder)}>{remainder>0?"add":"take off"} remainder</button>}
+            </StepAmount>
+            <div style={{marginLeft:"auto"}}><ChannelSelect value={channels[i]} onChange={v=>setAt(setChannels,i,v)}/></div>
+          </div>
+        </div>)}
+      </div>
+      <div style={{display:"flex",alignItems:"center",gap:10,marginTop:14,fontSize:13}}>
+        <span style={{fontWeight:700,color:remainder===0?G.green:G.red}}>Remainder {itemMoney(remainder/100)}</span>
+        <button style={mini} onClick={()=>setCosts(suggested())}>Reset to split by value</button>
+      </div>
+      {error&&<div style={{color:G.red,fontSize:12,marginTop:8}}>{error}</div>}
+      <div style={{marginTop:14}}><Btn v="green" disabled={saving||remainder!==0} onClick={confirmCosts}>{saving?"Saving…":"Confirm"}</Btn></div>
+    </div>
+  </div>;
+}
+function itemSpec(x){
+  const k=String(x.karat||""), karat=k&&(parseFloat(k)<=24?k+"K":k);
+  return [itemNum(x.weight_g)>0?itemNum(x.weight_g)+"g":"", karat, x.metal].filter(Boolean).join(" ") || "no weight";
+}
+
+// Descriptions to pick from: what the customer listed and what the note says.
+function itemNameChoices(shipment, logs){
+  const note=latestInspectionNote(logs, shipment.shipment_id);
+  const names=[
+    ...String(shipment.item||"").split(/\s\+\s|\n|;/),
+    ...(Array.isArray(shipment.item_manifest)?shipment.item_manifest.map(m=>m&&m.name):[]),
+    ...(note?inspectionNoteText(note).split(/\n|;/):[]),
+  ].map(t=>String(t||"").replace(/\s+/g," ").trim().slice(0,80)).filter(Boolean);
+  return [...new Set(names)];
+}
+
+function ItemEditor({item, choices, onSave, onCancel, busy}){
+  const [f,setF]=useState({description:item.description, metal:item.metal||"", karat:String(item.karat||""),
+    weight:itemCents(item.weight_g), est:itemCents(item.est_value), channel:item.channel||"unsorted"});
+  const set=(k,v)=>setF(p=>({...p,[k]:v}));
+  const withCurrent=(list,v)=>list.includes(v)?list:[v,...list];
+  const row=(label,el)=><div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+    <span style={{width:62,fontSize:10,fontWeight:700,color:G.muted,textTransform:"uppercase"}}>{label}</span>{el}</div>;
+  const pick=(k,list,label)=><select value={f[k]} onChange={e=>set(k,e.target.value)} style={{...itemSelectStyle,maxWidth:"100%"}}>
+    {withCurrent(list,f[k]).map(v=><option key={v} value={v}>{label(v)}</option>)}</select>;
+  return <div style={{display:"flex",flexDirection:"column",gap:8,background:"#FBF8F3",borderRadius:8,padding:10,marginTop:6}}>
+    {row("Item",pick("description",choices,v=>v))}
+    {row("Metal",<>{pick("metal",ITEM_METALS,v=>v||"—")}{pick("karat",ITEM_KARATS,v=>!v?"—":parseFloat(v)<=24?v+"K":v)}</>)}
+    {row("Weight",<StepAmount value={f.weight} onChange={v=>set("weight",v)} steps={[10,100,1000]} format={v=>v?v/100+"g":"—"}/>)}
+    {row("Est. value",<StepAmount value={f.est} onChange={v=>set("est",v)} steps={[100,1000,10000]} format={v=>itemMoney(v/100)}/>)}
+    {row("Channel",<ChannelSelect value={f.channel} onChange={v=>set("channel",v)}/>)}
+    <div style={{display:"flex",gap:8}}>
+      <Btn v="gold" small disabled={busy} onClick={()=>onSave({description:f.description,metal:f.metal,karat:f.karat,weight_g:f.weight?f.weight/100:"",est_value:f.est/100,channel:f.channel})}>{busy?"Saving…":"Save"}</Btn>
+      <Btn v="ghost" small onClick={onCancel}>Cancel</Btn>
+    </div>
+  </div>;
+}
+
+function ItemsPanel({shipment, items, logs, onAction, onAdjust}){
+  const [editId,setEditId]=useState(null);
+  const [busy,setBusy]=useState(false);
+  const live=liveItems(items);
+  const paid=["pending_leadsonline","complete"].includes(shipment.stage);
+  const off=paid&&live.length>0&&live.reduce((t,x)=>t+itemCents(x.cost),0)!==paidCentsFor(shipment,items);
+  const choices=itemNameChoices(shipment,logs);
+  async function run(body){ setBusy(true); const r=await onAction(body); setBusy(false); return r; }
+  async function add(){
+    const used=items.map(x=>x.description);
+    const next=choices.find(c=>!used.includes(c));
+    // The first item is the shipment itself; the server fills it in.
+    const r=await run({action:"addItem", shipment_id:shipment.shipment_id, data:items.length?{description:next||choices[0]||"Item"}:{}});
+    if(r) setEditId(r.item_id);
+  }
+  async function sendBack(x){
+    if(!confirm(`Return "${x.description}" to the sender?\n\nIts cost becomes $0 and it leaves inventory.`)) return;
+    const r=await run({action:"returnItem", item_id:x.item_id});
+    if(r&&r.paid&&liveItems(r.items).length) onAdjust("Paid amount still allocated across remaining items; adjust costs.");
+  }
+  const small={fontSize:11,padding:"2px 7px",background:"none",border:`1px solid ${G.border}`,borderRadius:5,cursor:busy?"wait":"pointer",color:G.muted};
+  return <div style={{borderTop:`1px solid ${G.border}`,paddingTop:12}}>
+    <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:8}}>
+      <span style={{flex:1,fontSize:11,fontWeight:700,color:G.gold,letterSpacing:"0.1em",textTransform:"uppercase"}}>Items{items.length?` (${items.length})`:""}</span>
+      {paid&&live.length>0&&<Btn v="ghost" small disabled={busy} onClick={()=>onAdjust("")}>Adjust costs</Btn>}
+      <Btn v="ghost" small disabled={busy} onClick={add}>+ item</Btn>
+    </div>
+    {!items.length&&<div style={{fontSize:12,color:G.muted}}>No split. The whole shipment counts as one item.</div>}
+    <div style={{display:"flex",flexDirection:"column",gap:8}}>
+      {items.map(x=>{
+        const col=ITEM_STATUS_COLOR[x.status]||G.blue, isLive=ITEM_LIVE.includes(x.status);
+        return <div key={x.item_id} style={{fontSize:12,opacity:isLive?1:0.6}}>
+          <div style={{display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
+            <span title={x.item_id} style={{flex:1,minWidth:120,fontWeight:600,color:G.text}}>{x.description}</span>
+            <span style={{fontSize:10,fontWeight:700,color:col,background:col+"14",borderRadius:4,padding:"1px 6px",textTransform:"uppercase"}}>{String(x.status).replace(/_/g," ")}</span>
+            {isLive&&<button disabled={busy} title="Edit item" style={small} onClick={()=>setEditId(editId===x.item_id?null:x.item_id)}>✎</button>}
+            {(x.status==="inspected"||x.status==="on_hold")&&<button disabled={busy} style={small} onClick={()=>sendBack(x)}>Return to sender</button>}
+            {x.status==="inspected"&&<button disabled={busy} title="Delete item" style={small} onClick={()=>{ if(confirm(`Delete "${x.description}"?`)) run({action:"deleteItem",item_id:x.item_id}); }}>🗑️</button>}
+          </div>
+          <div style={{color:G.muted,marginTop:2}}>
+            {itemSpec(x)} · est. {itemMoney(itemNum(x.est_value))}{String(x.cost)!==""?` · cost ${itemMoney(itemNum(x.cost))}`:""} · {itemChannelLabel(x.channel)}
+          </div>
+          {editId===x.item_id&&isLive&&<ItemEditor item={x} choices={choices} busy={busy} onCancel={()=>setEditId(null)}
+            onSave={async updates=>{ if(await run({action:"updateItem",item_id:x.item_id,updates})) setEditId(null); }}/>}
+        </div>;
+      })}
+    </div>
+    {off&&<div style={{marginTop:8,fontSize:12,color:G.orange}}>⚠ Item costs don't add up to the paid amount. Totals still use the paid amount.</div>}
+    {live.length>0&&live.every(x=>x.status==="inspected")&&<div style={{marginTop:8,fontSize:11,color:G.muted}}>A new inspection note or appraisal suggestion replaces items still marked inspected.</div>}
+  </div>;
+}
+
+// The appraise call behind Suggest, also run after an inspection note is saved.
+// The most recent inspection note is the input; the structured Inspection items
+// stand in only when there is no note at all.
+async function fetchAppraisal(shipment, photos, logs){
+  const manifest = Array.isArray(shipment.item_manifest) && shipment.item_manifest.length
+    ? shipment.item_manifest.map(it=>({name:it.name||"", price:it.price||""}))
+    : (shipment.item ? [{name:shipment.item, price:shipment.estimate||""}] : []);
+  const note = latestInspectionNote(logs, shipment.shipment_id);
+  const noteText = note ? inspectionNoteText(note).trim() : "";
+  const inspectionNotes = noteText ? [noteText] : inspectionItemsAsNotes(shipment.inspection_json);
+  const source = noteText
+    ? "inspection note"+(note.timestamp?" "+new Date(note.timestamp).toLocaleDateString():"")
+    : inspectionNotes.length ? "inspection items" : "";
+  const r = await fetch("/api/analyze", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({
+      mode:"appraise",
+      photos:(photos||[]).map(p=>p.drive_url).filter(Boolean),
+      inspection_notes:inspectionNotes,
+      manifest,
+    })
+  });
+  if (!r.ok) throw new Error("HTTP "+r.status);
+  const d = await r.json();
+  if (!d || typeof d.value!=="number") throw new Error("bad response");
+  return {d, source};
+}
+
 function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onUpdate,onNewShipment,onClose}) {
   const [modal,setModal]=useState(null);
   const [localLogs,setLocalLogs]=useState(contactLogs||[]);
@@ -2559,6 +2765,73 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
   const [showInspectedNotesPrompt, setShowInspectedNotesPrompt] = useState(false);
   const [showAppraisedPrompt, setShowAppraisedPrompt] = useState(false);
   const [showOfferPrompt, setShowOfferPrompt] = useState(false);
+  // Dec 26: this shipment's items. {id, items}; items null = the backend has no
+  // Items yet (or the read failed), and every item step is skipped. No item
+  // action is ever POSTed until a read has succeeded: an Apps Script version
+  // without these actions would file them as website leads.
+  const [itemState, setItemState] = useState({id:"", items:null});
+  const [costsModal, setCostsModal] = useState(null);   // {mode:"paid"|"adjust", warning}
+  const shownShipment = useRef("");
+  shownShipment.current = shipment?.shipment_id || "";
+  const items = itemState.id===shipment?.shipment_id ? itemState.items : null;
+  const putItems = (id, list) => { if(shownShipment.current===id) setItemState({id, items:list}); };
+  async function loadItems(id){
+    let list=null;
+    try{ const r=await apiFetch({action:"getItems",shipment_id:id}); if(r&&r.success===true&&Array.isArray(r.items)) list=r.items; }catch(e){}
+    putItems(id, list);
+    return list;
+  }
+  const inHand = ITEM_STAGES.includes(shipment?.stage);
+  useEffect(()=>{ setCostsModal(null); },[shipment?.shipment_id]);
+  useEffect(()=>{
+    if(shipment&&inHand) loadItems(shipment.shipment_id);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[shipment?.shipment_id, inHand]);
+  // Returns the response, or null after telling the user what failed.
+  async function itemAction(body){
+    const id=shipment.shipment_id;
+    try{
+      const r=await apiPost(body);
+      if(r&&r.success){ if(Array.isArray(r.items)) putItems(id, r.items); return r; }
+      alert("Item change not saved: "+((r&&r.error)||"no response"));
+    }catch(e){ alert("Item change not saved: "+(e.message||e)); }
+    return null;
+  }
+  // Appraise lines → items. Quiet on failure: without a split the shipment
+  // simply counts as one item.
+  async function itemsFromAppraisal(id, d){
+    if(!d||!Array.isArray(d.items)) return;
+    if((await loadItems(id))===null) return;
+    try{ const r=await apiPost({action:"upsertItems",shipment_id:id,items:d.items}); if(r&&r.success&&Array.isArray(r.items)) putItems(id, r.items); }
+    catch(e){ console.warn("items from appraisal:", e); }
+  }
+  async function itemsFromNote(logs){
+    const s=shipment;
+    try{ const {d}=await fetchAppraisal(s, photos, logs); await itemsFromAppraisal(s.shipment_id, d); }
+    catch(e){ console.warn("appraise after note:", e); }
+  }
+  async function markPaid(){
+    const stamp = new Date().toISOString(), stage="pending_leadsonline";
+    await apiPost({action:"updateShipment",shipment_id:shipment.shipment_id,updates:{stage, paid_at: stamp}});
+    onUpdate({...shipment, stage, paid_at: stamp});
+  }
+  // Payment is saved first and on its own; an item problem never undoes it.
+  async function confirmCosts(rows){
+    const mode=costsModal.mode, id=shipment.shipment_id;
+    if(mode==="paid"){
+      try{ await markPaid(); }
+      catch(e){ return "Not marked paid: "+(e.message||e); }
+    }
+    let err="";
+    try{
+      const r=await apiPost({action:"confirmItems",shipment_id:id,items:rows});
+      if(r&&r.success) putItems(id, r.items); else err=(r&&r.error)||"no response";
+    }catch(e){ err=e.message||String(e); }
+    if(err&&mode==="adjust") return "Not saved: "+err;
+    setCostsModal(null);
+    if(err) alert("Marked paid. The item costs weren't saved ("+err+"). Use Adjust costs on the Items section to set them.");
+    return "";
+  }
 
   // PERF PATCH (May 19): attribution is lazy-loaded.
   // Initial load uses getShipmentsLite (no attribution). When this detail pane opens,
@@ -2818,9 +3091,15 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
       }
       // STAMP: Pending Payment → Pending LeadsOnline records when payment was sent.
       if (stage === "pending_leadsonline" && shipment.stage === "pending_payment") {
-        const stamp = new Date().toISOString();
-        await apiPost({action:"updateShipment",shipment_id:shipment.shipment_id,updates:{stage, paid_at: stamp}});
-        onUpdate({...shipment, stage, paid_at: stamp});
+        // Dec 26: with items on file, confirm their costs first. None → mark paid
+        // as before and let the server file the shipment as one item.
+        const id = shipment.shipment_id;
+        const list = items || await loadItems(id);
+        if (liveItems(list).length) { setCostsModal({mode:"paid", warning:""}); return; }
+        await markPaid();
+        if (list && !list.length) {
+          apiPost({action:"confirmItems",shipment_id:id}).then(r=>{ if(r&&r.success) putItems(id, r.items); }).catch(()=>{});
+        }
         return;
       }
       // AUG 17: last line of defence. If anything ever reaches here with
@@ -3177,7 +3456,9 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
         onSaved={(newLog)=>{
           setShowInspectedNotesPrompt(false);
           if (newLog) setLocalLogs(prev=>[newLog,...prev]);
+          // The appraisal prompt runs Suggest, which fills the items itself.
           if (appraisedBlank(shipment)) setShowAppraisedPrompt(true);
+          else if (newLog) itemsFromNote([...localLogs,newLog]);
         }}
         onSkip={()=>setShowInspectedNotesPrompt(false)}
       />
@@ -3187,12 +3468,17 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
         shipment={shipment}
         photos={photos}
         logs={localLogs}
+        onSuggested={d=>itemsFromAppraisal(shipment.shipment_id, d)}
         onSaved={(value)=>{
           setShowAppraisedPrompt(false);
           onUpdate({...shipment, appraised_value: String(value)});
         }}
         onSkip={()=>setShowAppraisedPrompt(false)}
       />
+    )}
+    {costsModal && items && (
+      <ItemCostsModal key={costsModal.mode+liveItems(items).map(x=>x.item_id).join()} shipment={shipment} items={items} mode={costsModal.mode} warning={costsModal.warning}
+        onConfirm={confirmCosts} onClose={()=>setCostsModal(null)}/>
     )}
     {showOfferPrompt && (
       <OfferPromptModal
@@ -3344,6 +3630,8 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
           <Field label="Shipping Type" value={shipment.shipping_type}/>
           <InlineBinEditor shipment={shipment} onUpdate={onUpdate}/>
           <InspectionPanel shipment={shipment} onUpdate={onUpdate}/>
+          {items && <ItemsPanel key={shipment.shipment_id} shipment={shipment} items={items} logs={localLogs} onAction={itemAction}
+            onAdjust={warning=>setCostsModal({mode:"adjust", warning})}/>}
           <NotesPanel shipment={shipment}/>
         </div>
         <div style={{display:"flex",flexDirection:"column",gap:12}}>
@@ -3508,6 +3796,8 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
         const updated=[...localLogs];
         updated[updated.length-1-idx]=updatedLog;
         setLocalLogs(updated);
+        const latest=latestInspectionNote(updated, shipment.shipment_id);
+        if(latest===updatedLog) itemsFromNote(updated);
       }} onDelete={(idx)=>{
         const updated=[...localLogs];
         updated.splice(updated.length-1-idx,1);
@@ -3541,7 +3831,7 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
 
     {/* Modals */}
     {modal==="edit"&&<EditModal shipment={shipment} customer={customer} onSave={({shipment:s,customer:c})=>{onUpdate(s,c);setModal(null);}} onClose={()=>setModal(null)}/>}
-    {modal==="log"&&<LogModal shipment={shipment} customer={customer} onSave={log=>{setLocalLogs(p=>[...p,log]);setModal(null);}} onClose={()=>setModal(null)}/>}
+    {modal==="log"&&<LogModal shipment={shipment} customer={customer} onSave={log=>{setLocalLogs(p=>[...p,log]);setModal(null);if(isInspectionLog(log))itemsFromNote([...localLogs,log]);}} onClose={()=>setModal(null)}/>}
     {modal==="stage"&&<StageModal shipment={shipment} onSave={stage=>{onUpdate({...shipment,stage});setModal(null);}} onClose={()=>setModal(null)}/>}
     {modal==="addShipment"&&customer&&<AddShipmentModal customer={customer} onSave={s=>{onNewShipment(s);setModal(null);}} onClose={()=>setModal(null)}/>}
     {modal==="paymentId"&&<PaymentIdModal shipment={shipment} customer={customer} onSave={updates=>{onUpdate({...shipment,...updates}, {...customer, id_type:updates.id_type, id_number:updates.id_number, id_state:updates.id_state, date_birth:updates.date_birth, id_photo_url:updates.id_photo_url, sworn_statement_at:updates.sworn_statement_at||customer?.sworn_statement_at});setModal(null);}} onClose={()=>setModal(null)}/>}
@@ -7364,13 +7654,14 @@ function InventoryTab({onOpenShipment}) {
   const [showEmpty,setShowEmpty] = useState(false);
   const [editing,setEditing] = useState(false);
   const [busy,setBusy]       = useState("");      // shipment_id being written
-  const [listing,setListing] = useState(null);   // shipment_id whose List form is open
+  const [listing,setListing] = useState(null);   // rowKey of the row whose List form is open
   const [lForm,setLForm]     = useState({where:"eBay", other:"", price:"", url:""});
   const [moved,setMoved]     = useState({});      // shipment_id → new bin, applied locally until the next load
   const [view,setView]       = useState("age");   // age | bin
   const [planF,setPlanF]     = useState("all");   // all | ebay | melt | beached | hold | none
+  const [chanF,setChanF]     = useState("all");   // all | an ITEM_CHANNELS value
   // Manual items (Inventory Items tab): the add form and the one row open for edit.
-  const blankItem = ()=>({description:"", cost:"", appraised:"", bin:"", acquired_date:new Date().toISOString().slice(0,10), note:""});
+  const blankItem = ()=>({description:"", cost:"", appraised:"", bin:"", acquired_date:new Date().toISOString().slice(0,10), note:"", channel:"unsorted"});
   const [adding,setAdding]   = useState(false);
   const [aForm,setAForm]     = useState(blankItem);
   const [editItem,setEditItem] = useState(null);  // id of the manual item being edited
@@ -7405,6 +7696,8 @@ function InventoryTab({onOpenShipment}) {
   }
   async function emptyBin(bin, items){
     if(!items.length) return;
+    // Items share their shipment's bin, so clear each shipment once.
+    items = items.filter((x,i)=>items.findIndex(y=>y.shipment_id===x.shipment_id)===i);
     if(!confirm(`Clear bin ${bin}?\n\n${items.length} item${items.length!==1?"s":""} lose their bin and drop off Inventory — a shipment with no bin isn't on the shelf any more. The shipments themselves are untouched.`)) return;
     for(const it of items) await setBin(it, "");
   }
@@ -7444,7 +7737,7 @@ function InventoryTab({onOpenShipment}) {
   function openEdit(x){
     if(editItem===x.shipment_id){ setEditItem(null); return; }
     setEForm({description:x.description||x.item||"", cost:x.cost?String(x.cost):"", appraised:x.appraised?String(x.appraised):"",
-      bin:x.bin||"", acquired_date:x.acquired_date||"", note:x.note||""});
+      bin:x.bin||"", acquired_date:x.acquired_date||"", note:x.note||"", channel:x.channel||"unsorted"});
     setEditItem(x.shipment_id);
   }
   async function saveItem(x){
@@ -7458,9 +7751,12 @@ function InventoryTab({onOpenShipment}) {
   }
   function openList(item){
     setLForm({where:"eBay", other:"", price: item.appraised ? String(item.appraised) : "", url:""});
-    setListing(item.shipment_id);
+    setListing(rowKey(item));
   }
 
+  // A row is an item; a shipment nobody has split has no item_id and is one row.
+  const rowKey = x => x.item_id || x.shipment_id;
+  const chanOf = x => x.channel || "unsorted";
   const norm = v => { const t=String(v==null?"":v).trim(); const m=t.match(/^(?:bin\s*)?(\d+)$/i); return m?String(parseInt(m[1],10)):t.toUpperCase(); };
   // Apply local moves, then lay every shelf out — empty ones included.
   const byBin = {};
@@ -7487,6 +7783,7 @@ function InventoryTab({onOpenShipment}) {
     if(status==="pending" && x.purchased) return false;
     if(status==="listed" && !x.listed_on) return false;
     if(planF==="none" ? !!x.plan : (planF!=="all" && x.plan!==planF)) return false;
+    if(chanF!=="all" && chanOf(x)!==chanF) return false;
     if(window_!=="any"){
       const d = ageDays(x);
       if(d===null) return false;
@@ -7509,12 +7806,19 @@ function InventoryTab({onOpenShipment}) {
     if(db==null) return -1;
     return db-da;
   });
-  const filtered = readyOnly || status!=="all" || window_!=="any" || planF!=="all";
+  const filtered = readyOnly || status!=="all" || window_!=="any" || planF!=="all" || chanF!=="all";
   const allItems = Object.values(byBin).flat();
-  const listedItems = allItems.filter(x=>x.listed_on);
+  // Listings live on the shipment, so count each shipment once.
+  const listedItems = allItems.filter((x,i)=>x.listed_on && allItems.findIndex(y=>y.shipment_id===x.shipment_id)===i);
   const listedAsking = listedItems.reduce((t,x)=>t+(parseFloat(x.listed_price)||0),0);
   const ebayItems = allItems.filter(x=>x.plan==="ebay");
   const ebayAppraised = ebayItems.reduce((t,x)=>t+(parseFloat(x.appraised)||0),0);
+
+  // Owned stock on screen, by channel.
+  const byChannel = ITEM_CHANNELS.map(([v,label])=>{
+    const xs = shownOwned.filter(x=>chanOf(x)===v), sum = k=>xs.reduce((t,x)=>t+(parseFloat(x[k])||0),0);
+    return {v, label, count:xs.length, cost:sum("paid"), est:sum("appraised")};
+  });
 
   const card = {background:"#fff",border:`1px solid ${G.border}`,borderRadius:10,padding:"12px 14px"};
   const th   = {padding:"8px 10px",fontSize:11,color:G.muted,fontWeight:700,letterSpacing:"0.05em",textTransform:"uppercase",textAlign:"right"};
@@ -7529,6 +7833,10 @@ function InventoryTab({onOpenShipment}) {
         <input value={f[k]} type={type} onChange={e=>{ const v=e.target.value; setF(p=>({...p,[k]:v})); }}
           style={{width:(k==="description"||k==="note")?"100%":w,boxSizing:"border-box",padding:"6px 9px",fontSize:13,border:`1px solid ${G.border}`,borderRadius:6}}/>
       </div>)}
+    <div>
+      <div style={{fontSize:10,color:G.muted,fontWeight:700,textTransform:"uppercase",marginBottom:4}}>Channel</div>
+      <ChannelSelect value={f.channel} onChange={v=>setF(p=>({...p,channel:v}))}/>
+    </div>
   </div>;
 
   const binInput = x => <td style={{...td,textAlign:"left"}} onClick={e=>e.stopPropagation()}>
@@ -7551,11 +7859,12 @@ function InventoryTab({onOpenShipment}) {
         <th style={th}>Appraised</th>
         <th style={th}>Days</th>
         <th style={{...th,textAlign:"left"}}>Ready</th>
+        <th style={{...th,textAlign:"left"}}>Channel</th>
         <th style={{...th,textAlign:"left"}}>Plan</th>
         {editing && !binCol && <th style={{...th,textAlign:"left"}}>Bin</th>}
       </tr></thead>
       <tbody>
-        {items.flatMap(x=>[<tr key={x.shipment_id}
+        {items.flatMap(x=>[<tr key={rowKey(x)}
           onClick={editing?undefined:(x.kind==="manual"?()=>openEdit(x):()=>onOpenShipment&&onOpenShipment(x.shipment_id))}
           title={editing?"":(x.kind==="manual"?"Edit this manual item":"Open this shipment in its queue")}
           style={{cursor:editing?"default":"pointer",opacity:busy===x.shipment_id?0.5:1}}
@@ -7565,7 +7874,7 @@ function InventoryTab({onOpenShipment}) {
           <td style={{...td,textAlign:"left",fontWeight:600}}>
             {x.kind==="manual"
               ? <span style={{display:"inline-flex",alignItems:"center",gap:6}}>{chip("#F0EDE8",G.text,"M","Manual item — not a shipment")}{x.shipment_id}</span>
-              : x.shipment_id}
+              : <>{x.shipment_id}{x.items_in_shipment>1 && <div style={{fontSize:10,fontWeight:400,color:G.muted}}>{x.item_id}</div>}</>}
           </td>
           <td style={{...td,textAlign:"left"}}>{x.customer||"—"}</td>
           <td style={{...td,textAlign:"left",color:G.muted,maxWidth:260,whiteSpace:"normal"}}>{x.item||"—"}</td>
@@ -7576,7 +7885,7 @@ function InventoryTab({onOpenShipment}) {
               {x.partial_sales>0 && chip("#FFF4E0",G.orange,`PARTIAL ×${x.partial_sales}`,`${x.partial_sales} sale row${x.partial_sales!==1?"s":""} recorded — Paid and Appraised show what's left`)}
             </span>
           </td>
-          <td style={td}>{x.purchased?invMoney(x.paid):<span style={{color:G.muted}}>—</span>}</td>
+          <td style={td} title={x.cost_adjusted?"Shared out from what the shipment has left; the item costs on file don't add up to it":""}>{x.purchased?invMoney(x.paid):<span style={{color:G.muted}}>—</span>}</td>
           <td style={td}>{x.appraised?invMoney(x.appraised):<span style={{color:G.muted}}>—</span>}</td>
           <td style={{...td,color:G.muted}}>{invDays(x.days_since_arrival)}</td>
           <td style={{...td,textAlign:"left"}} onClick={x.purchased?(e=>e.stopPropagation()):undefined}>
@@ -7600,9 +7909,10 @@ function InventoryTab({onOpenShipment}) {
                   : chip("#FFF4E5",G.orange,`HOLD ${x.hold_days_left}d`,`Hold clears ${String(x.hold_clears_on).slice(0,10)}`))
               : chip("#F0EDE8",G.muted,"NOT READY","Not purchased yet — the hold clock starts at purchase")}
           </td>
+          <td style={{...td,textAlign:"left"}}>{chip("#F0EDE8",chanOf(x)==="unsorted"?G.muted:G.text,itemChannelLabel(chanOf(x)).toUpperCase(),"Channel")}</td>
           <td style={{...td,textAlign:"left"}} onClick={e=>e.stopPropagation()}>
             {x.kind==="manual" ? <span style={{color:G.muted}}>—</span> :
-            <select value={x.plan||""} disabled={busy===x.shipment_id} onChange={e=>savePlan(x,e.target.value)}
+            <select title={x.items_in_shipment>1?`Applies to all ${x.items_in_shipment} items in this shipment`:""} value={x.plan||""} disabled={busy===x.shipment_id} onChange={e=>savePlan(x,e.target.value)}
               style={{padding:"4px 6px",fontSize:12,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff"}}>
               {INV_PLANS.map(([v,label])=><option key={v} value={v}>{label}</option>)}
             </select>}
@@ -7610,7 +7920,7 @@ function InventoryTab({onOpenShipment}) {
           {editing && !binCol && binInput(x)}
         </tr>,
         editItem===x.shipment_id && x.kind==="manual" && <tr key={x.shipment_id+"_edit"}>
-          <td colSpan={(editing||binCol)?10:9} style={{...td,textAlign:"left",background:"#FBF8F3"}} onClick={e=>e.stopPropagation()}>
+          <td colSpan={(editing||binCol)?11:10} style={{...td,textAlign:"left",background:"#FBF8F3"}} onClick={e=>e.stopPropagation()}>
             {itemFields(eForm, setEForm)}
             <div style={{display:"flex",gap:8,marginTop:10,alignItems:"center"}}>
               <Btn v="gold" small disabled={busy===x.shipment_id || !eForm.description.trim()} onClick={()=>saveItem(x)}>
@@ -7621,8 +7931,8 @@ function InventoryTab({onOpenShipment}) {
             </div>
           </td>
         </tr>,
-        listing===x.shipment_id && <tr key={x.shipment_id+"_list"}>
-          <td colSpan={(editing||binCol)?10:9} style={{...td,textAlign:"left",background:"#F7FAFF"}} onClick={e=>e.stopPropagation()}>
+        listing===rowKey(x) && <tr key={rowKey(x)+"_list"}>
+          <td colSpan={(editing||binCol)?11:10} style={{...td,textAlign:"left",background:"#F7FAFF"}} onClick={e=>e.stopPropagation()}>
             <div style={{display:"flex",alignItems:"flex-end",gap:10,flexWrap:"wrap"}}>
               <div>
                 <div style={{fontSize:10,color:G.muted,fontWeight:700,textTransform:"uppercase",marginBottom:4}}>Where</div>
@@ -7751,7 +8061,13 @@ function InventoryTab({onOpenShipment}) {
         return <button key={v} onClick={()=>setPlanF(v)} style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",
           background:on?G.dark:"transparent",color:on?G.cream:G.muted,border:`1px solid ${on?G.dark:G.border}`}}>{label}</button>;
       })}
-      {filtered && <button onClick={()=>{setStatus("all");setWindow("any");setReadyOnly(false);setPlanF("all");}}
+      <span style={{fontSize:11,color:G.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.05em",marginLeft:8}}>Channel</span>
+      {[["all","All"],...ITEM_CHANNELS].map(([v,label])=>{
+        const on = chanF===v;
+        return <button key={v} onClick={()=>setChanF(v)} style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",
+          background:on?G.dark:"transparent",color:on?G.cream:G.muted,border:`1px solid ${on?G.dark:G.border}`}}>{label}</button>;
+      })}
+      {filtered && <button onClick={()=>{setStatus("all");setWindow("any");setReadyOnly(false);setPlanF("all");setChanF("all");}}
         style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",background:"transparent",color:G.muted,border:`1px dashed ${G.border}`}}>Clear filters</button>}
     </div>}
 
@@ -7760,7 +8076,7 @@ function InventoryTab({onOpenShipment}) {
        <div style={{fontSize:32,marginBottom:12}}>📦</div>
        <div style={{fontSize:14}}>{filtered?"Nothing matches these filters.":"Every bin is empty."}</div>
      </div>}
-     {view==="age" && !!byAge.length && <div style={{marginBottom:16,background:"#fff",border:`1px solid ${G.border}`,borderRadius:10}}>
+     {view==="age" && !!byAge.length && <div style={{marginBottom:16,background:"#fff",border:`1px solid ${G.border}`,borderRadius:10,overflowX:"auto"}}>
        {invTable(byAge, true)}
      </div>}
      {view==="bin" && shownBins.map(bin=>{
@@ -7777,7 +8093,7 @@ function InventoryTab({onOpenShipment}) {
            <div style={{flex:1}}/>
            {editing && <Btn v="ghost" small onClick={()=>emptyBin(bin, items)}>Clear bin</Btn>}
          </div>
-         {invTable(items, false)}
+         <div style={{overflowX:"auto"}}>{invTable(items, false)}</div>
        </div>;
      })}
 
@@ -7791,6 +8107,14 @@ function InventoryTab({onOpenShipment}) {
        <span>{invMoney(shownOwned.reduce((t,x)=>t+(parseFloat(x.paid)||0),0))} paid</span>
        <span style={{color:G.muted}}>·</span>
        <span>{invMoney(shownItems.reduce((t,x)=>t+(parseFloat(x.appraised)||0),0))} appraised</span>
+     </div>}
+
+     {!!shownOwned.length && <div style={{display:"grid",gridTemplateColumns:isMobile?"1fr 1fr":"repeat(5,1fr)",gap:10,marginBottom:12}}>
+       {byChannel.map(c=><div key={c.v} style={card}>
+         <div style={{fontSize:11,color:G.muted,fontWeight:600}}>{c.label}{filtered?" (filtered)":""}</div>
+         <div style={{fontSize:18,fontWeight:700,color:G.text,marginTop:2}}>{c.count}</div>
+         <div style={{fontSize:11,color:G.muted,marginTop:2}}>{invMoney(c.cost)} cost · {invMoney(c.est)} est. value</div>
+       </div>)}
      </div>}
 
      {/* Empty shelves live at the bottom, out of the way until asked for */}

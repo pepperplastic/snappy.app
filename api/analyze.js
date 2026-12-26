@@ -249,12 +249,23 @@ function purityToDecimal(v) {
   return null;
 }
 
+// Purity as written → what the Items sheet stores: "14K"/"585" gold → "14",
+// "sterling" → "925", "pt950" → "950".
+function karatLabel(v, metal) {
+  const d = purityToDecimal(v);
+  if (d === null) return '';
+  if (metal === 'Silver' || metal === 'Platinum') return String(Math.round(d * 1000));
+  const k = [10, 14, 18, 22, 24].find((x) => Math.abs(x / 24 - d) < 0.004);
+  return String(k || Math.round(d * 24 * 10) / 10);
+}
+
 const APPRAISE_EMPTY_HINT = 'Add weights and karats to inspection notes';
 
 // The model extracts items from the free-text inspection notes; everything
 // numeric after that happens here. value is always this function's own sum.
 function computeAppraisal(modelItems, gold, silver) {
   const lines = [];
+  const items = [];   // the same lines as data, for the CRM's Items
   let total = 0, valued = 0, excluded = 0, verify = 0, anyPremium = false;
   modelItems.slice(0, 30).forEach((m, i) => {
     if (!m || typeof m !== 'object') return;
@@ -266,6 +277,14 @@ function computeAppraisal(modelItems, gold, silver) {
     const gross = parseFloat(m.weight_g);
     const purityText = clip(m.karat_or_purity, 12).trim();
     const p = purityToDecimal(purityText);
+    const item = {
+      description: name,
+      metal: /plate|filled|vermeil/i.test(`${flag} ${source}`) ? 'plated' : metal ? metal.toLowerCase() : p !== null ? 'gold' : '',
+      karat: karatLabel(purityText, metal),
+      weight_g: gross > 0 ? r2(gross) : '',
+      est_value: 0,
+    };
+    items.push(item);
 
     if (!(gross > 0) || p === null) { excluded++; lines.push(`${name} — no weight in notes ${from}`); return; }
     const shown = `${name} — ${r2(gross)}g ${purityText.toUpperCase()}${metal && metal !== 'Gold' ? ' ' + metal : ''} ${from}`;
@@ -284,7 +303,8 @@ function computeAppraisal(modelItems, gold, silver) {
     if (capped) prem = melt;
     if (prem > 0) anyPremium = true;
     const reason = clip(m.premium_reason, 80).trim();
-    total += r2(melt + prem); valued++;
+    item.est_value = r2(melt + prem);
+    total += item.est_value; valued++;
     lines.push(shown
       + (ded > 0 ? ` → −${r2(ded)}g stones = ${r2(net)}g` : '')
       + ` → ${r2(fine)}g fine → $${melt.toFixed(2)}`
@@ -298,6 +318,7 @@ function computeAppraisal(modelItems, gold, silver) {
   return {
     value: total,
     lines,
+    items,
     total_line: lines.length ? `Total — ${parts.join(', ')} → $${total.toFixed(2)}` : '',
     // Notes-derived values are never High.
     confidence: (excluded || verify || !valued) ? 'Low' : 'Medium',
@@ -314,7 +335,7 @@ async function handleAppraise(raw, res) {
 
   // Nothing to read weights from — skip the call.
   if (!notes.length) {
-    return res.status(200).json({ value: 0, lines: [], total_line: '', confidence: 'Low', basis: 'melt', hint: APPRAISE_EMPTY_HINT });
+    return res.status(200).json({ value: 0, lines: [], items: [], total_line: '', confidence: 'Low', basis: 'melt', hint: APPRAISE_EMPTY_HINT });
   }
 
   // Spot is the live daily price (metalpriceapi, else the fallback) — never the

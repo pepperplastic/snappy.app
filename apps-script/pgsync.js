@@ -368,6 +368,12 @@ function pgReconcile(dryRun) {
     if (bad.length) Logger.log('    FAILED: ' + bad.slice(0, 20).join(', '));
   });
 
+  // Dec 26: Items (items.gs) — flip cleared holds to ready, then match the table.
+  if (!dryRun) {
+    try { itemsRefreshHold(); } catch (e) { Logger.log('itemsRefreshHold (non-fatal): ' + e); }
+    pgReconcileItems();
+  }
+
   Logger.log('done in ' + Math.round((new Date() - started) / 1000) + 's');
 }
 

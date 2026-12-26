@@ -56,6 +56,7 @@ const READ_ACTIONS = new Set([
   'getSales',
   'crm_leads',
   'funnel_by_day',
+  'getItems',
 ]);
 
 // doPost falls through to handleLeadIngestion for unknown actions, so an
@@ -76,6 +77,7 @@ const WRITE_ACTIONS = new Set([
   'getCommsDashboard', 'addDoNotContact', 'getLabelUrl', 'getRules', 'explainRegistration',
   'getInventoryByBin', 'setListing', 'setInventoryPlan',
   'addInventoryItem', 'updateInventoryItem',
+  'upsertItems', 'addItem', 'updateItem', 'deleteItem', 'returnItem', 'confirmItems',
   'getLeadPhotos',
 ]);
 
@@ -317,6 +319,32 @@ async function pgGetPhotos(params) {
   return rows.map(toPhoto);
 }
 
+// Mirrors getItems in items.gs, hold clock included: on_hold reads as ready 30
+// days after the purchase date, whatever the stored status says.
+const ITEM_FIELDS = ['created_at', 'description', 'metal', 'karat', 'weight_g', 'est_value',
+  'cost', 'channel', 'status', 'bin', 'lot_id', 'proceeds', 'proceeds_at', 'note'];
+const PURCHASED_STAGES = ['pending_payment', 'pending_leadsonline', 'complete'];
+
+async function pgGetItems(params) {
+  const shipLegacy = blank(params.shipment_id);
+  const shipId = await resolveLegacy('shipments', shipLegacy);
+  if (!shipId) throw new Error('shipment ' + shipLegacy + ' not in Postgres');   // falls back to Sheets
+  const rows = await fetchAll(() =>
+    supabase().from('items').select('*, shipments(stage, purchased_at, paid_at)')
+      .eq('shipment_id', shipId).order('legacy_id', { ascending: true }));
+  return {
+    success: true,
+    items: rows.map((r) => {
+      const out = { item_id: s(r.legacy_id), shipment_id: shipLegacy };
+      for (const k of ITEM_FIELDS) out[k] = s(r[k]);
+      const sh = r.shipments || {};
+      const from = PURCHASED_STAGES.includes(sh.stage) ? Date.parse(sh.purchased_at || sh.paid_at || '') : NaN;
+      if (out.status === 'on_hold' && from + 30 * 86400000 <= Date.now()) out.status = 'ready';
+      return out;
+    }),
+  };
+}
+
 const PG_READ_ROUTES = {
   getCustomers:           { table: 'customers',    handler: pgGetCustomers },
   getShipmentsLite:       { table: 'shipments',    handler: pgGetShipmentsLite },
@@ -324,6 +352,7 @@ const PG_READ_ROUTES = {
   getShipmentAttribution: { table: 'shipments',    handler: pgGetShipmentAttribution },
   getContactLog:          { table: 'contact_logs', handler: pgGetContactLog },
   getPhotos:              { table: 'photos',       handler: pgGetPhotos },
+  getItems:               { table: 'items',        handler: pgGetItems },
 };
 
 // ── Write mirrors ─────────────────────────────────────────────────

@@ -16,6 +16,11 @@
 //  lot with no ids named can't release anything, so its items stay listed
 //  until they're linked.
 //
+//  ROWS ARE ITEMS (Dec 26): each shipment is laid out as its Items rows
+//  (items.gs, itmShipmentView), which always add up to the shipment's own paid
+//  and appraised; no Items rows = one row, as before. summary still counts
+//  shipments, so ROI's inventory figures don't move.
+//
 //  The FL 538 hold runs from the purchase date (purchased_at, stamped when a
 //  shipment reaches pending_payment — see the stampMap in updateShipment).
 // ═══════════════════════════════════════════════════════════════════════
@@ -114,6 +119,7 @@ function getInventoryByBin() {
   if (!binCol) return { success: false, error: 'no bin column found on the Shipments sheet' };
 
   var now = new Date();
+  var itemsByShip = _itmByShipment(_itmAll());
   var bins = {};
   var summary = { owned_count: 0, owned_paid: 0, owned_appraised: 0,
                   unpurchased_count: 0, unpurchased_appraised: 0, ready: 0, hold: 0,
@@ -127,7 +133,8 @@ function getInventoryByBin() {
     if (!id || (ss8 && ss8.closed)) return;
     var partialSales = ss8 ? ss8.sales.length : 0;
     var stage = String(s.stage || '').toLowerCase().trim();
-    var purchased = INV_PURCHASED_STAGES.indexOf(stage) !== -1;
+    var hold = itmHold(s, now);
+    var purchased = hold.purchased;
     var bin = _invBinKey(s[binCol]);
     // A bin means it's on the shelf, whatever the stage; no bin means it isn't
     // here any more.
@@ -135,29 +142,44 @@ function getInventoryByBin() {
     var key = bin;
 
     var arrived = _invDate(s.received_at);
-    var paidDate = purchased ? (_invDate(s.purchased_at) || _invDate(s.paid_at)) : null;
-    var holdClears = paidDate ? new Date(paidDate.getTime() + INV_HOLD_DAYS * 86400000) : null;
+    var paidDate = hold.paid_date, holdClears = hold.clears;
     var paid = purchased ? (parseFloat(s.purchase_price) || 0) : 0;
     var appraised = parseFloat(s.appraised_value) || 0;
+    var fullPaid = paid;
     // Partly sold: what's left of it, not the whole shipment.
     if (partialSales) {
       if (purchased) paid = ss8.remaining_cost;
       appraised = ss8.remaining_appraised;
     }
-    var ready = !!(purchased && holdClears && holdClears <= now);
+    var ready = hold.ready;
     var holdDaysLeft = (purchased && holdClears) ? Math.max(0, Math.ceil((holdClears.getTime() - now.getTime()) / 86400000)) : null;
 
-    (bins[key] = bins[key] || []).push({
+    var view = itmShipmentView(s, itemsByShip[id] || [], {
+      purchased: purchased, paid: paid, appraised: appraised,
+      has_appraised: String(s.appraised_value === undefined || s.appraised_value === null ? '' : s.appraised_value).trim() !== '',
+      ratio: (partialSales && fullPaid > 0) ? paid / fullPaid : 1,
+    });
+    if (!view.length) return;   // every item went back or moved on
+    paid = _itmSum(view, function (x) { return x.cost; });
+    appraised = _itmSum(view, function (x) { return x.est_value; });
+
+    view.forEach(function (it) { (bins[key] = bins[key] || []).push({
       bin: key,
       shipment_id: id,
+      item_id: it.item_id,
+      items_in_shipment: view.length,
+      channel: it.channel,
+      status: !purchased ? 'inspected' : ready ? 'ready' : 'on_hold',
+      metal: it.metal, karat: it.karat, weight_g: it.weight_g,
+      cost_adjusted: it.adjusted,   // recorded item costs didn't add up to paid; shown scaled to fit
       customer: custName[s.customer_id] || String(s.customer_id || ''),
-      item: _invItem(s.item),
+      item: _invItem(it.description),
       stage: stage,
       arrived_at: _invIso(arrived),
       days_since_arrival: _invDays(arrived, now),
       purchased: purchased,
-      paid: paid,
-      appraised: appraised,
+      paid: it.cost,
+      appraised: it.est_value,
       paid_at: _invIso(paidDate),
       hold_clears_on: _invIso(holdClears),
       hold_days_left: holdDaysLeft,
@@ -168,7 +190,7 @@ function getInventoryByBin() {
       listed_url: String(s.listed_url || '').trim(),
       plan: String(s.plan || '').trim(),
       partial_sales: partialSales,   // Dec 14: count of sale rows on an open shipment (0 = none)
-    });
+    }); });
 
     if (purchased) {
       summary.owned_count++; summary.owned_paid += paid; summary.owned_appraised += appraised;
@@ -191,6 +213,9 @@ function getInventoryByBin() {
         kind: 'manual',
         bin: bin,
         shipment_id: id,
+        item_id: id,
+        channel: m.channel || 'unsorted',
+        status: 'ready',
         customer: '',
         item: _invItem(m.description),
         description: String(m.description || ''),
@@ -355,6 +380,8 @@ function setInventoryPlan(parsed) {
 
   var ok = updateShipment(id, { plan: plan });
   if (ok === false) return { success: false, error: 'shipment ' + id + ' not found' };
+  // Shortcut: the plan sets the channel on all of the shipment's items.
+  try { itemsSetPlanChannel(id, plan); } catch (e) { Logger.log('items channel (non-fatal): ' + e); }
   Logger.log('setInventoryPlan ' + id + ' → ' + (plan || 'none'));
   return { success: true, shipment_id: id, plan: plan };
 }
@@ -367,38 +394,16 @@ function handleSetInventoryPlan(parsed) {
 
 // ═══════════════════════════════════════════════════════════════════════
 //  MANUAL ITEMS — stock that didn't arrive as a shipment (bought over the
-//  counter, kept from a lot, etc). One row per item on the "Inventory Items"
-//  tab. getInventoryByBin merges them in as owned and READY (no 538 hold
-//  applies), kind "manual". They are never shipments, so they never reach
+//  counter, kept from a lot, etc). Dec 26: these live on the Items tab with a
+//  blank shipment_id, keeping their INV- ids; the old "Inventory Items" tab is
+//  read only for rows not converted yet (_itmConvertManual). getInventoryByBin
+//  merges them in as owned and READY (no 538 hold applies), kind "manual". They are never shipments, so they never reach
 //  registrations / fulfilled / arrived / purchased or the ROI Paid card; the
 //  only place they count is inventory value. Same bin rule as shipments:
 //  blank the bin and the item is off the shelf.
 // ═══════════════════════════════════════════════════════════════════════
 var INV_ITEMS_TAB = 'Inventory Items';
-var INV_ITEMS_COLS = ['id', 'description', 'cost', 'appraised', 'bin', 'acquired_date', 'note', 'created_at'];
-var INV_ITEMS_EDITABLE = ['description', 'cost', 'appraised', 'bin', 'acquired_date', 'note'];
-
-function _invItemsSheet(create) {
-  var ss = SpreadsheetApp.openById(SHEET_ID);
-  var sheet = ss.getSheetByName(INV_ITEMS_TAB);
-  if (!sheet) {
-    if (!create) return null;
-    sheet = ss.insertSheet(INV_ITEMS_TAB);
-    sheet.appendRow(INV_ITEMS_COLS);
-    sheet.getRange(1, 1, 1, INV_ITEMS_COLS.length).setFontWeight('bold').setBackground('#1A1816').setFontColor('#C8953C');
-    sheet.setFrozenRows(1);
-    Logger.log('Created ' + INV_ITEMS_TAB + ' tab');
-    return sheet;
-  }
-  var headers = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 1)).getValues()[0];
-  INV_ITEMS_COLS.forEach(function (col) {
-    if (headers.indexOf(col) >= 0) return;
-    var next = sheet.getLastColumn() + 1;
-    sheet.getRange(1, next).setValue(col).setFontWeight('bold').setBackground('#1A1816').setFontColor('#C8953C');
-    headers.push(col);
-  });
-  return sheet;
-}
+var INV_ITEMS_EDITABLE = ['description', 'cost', 'appraised', 'bin', 'acquired_date', 'note', 'channel'];
 
 // Sheets turns "2026-11-10" into a Date; hand it back as the same plain day.
 function _invDay(v) {
@@ -407,65 +412,74 @@ function _invDay(v) {
   return String(v).trim().slice(0, 10);
 }
 
-function _invItemValue(col, v) {
-  if (col === 'cost' || col === 'appraised') {
-    var n = parseFloat(v);
-    return isNaN(n) ? '' : Math.round(n * 100) / 100;
-  }
-  if (col === 'bin') return String(v === null || v === undefined ? '' : v).trim().slice(0, 20);
-  if (col === 'acquired_date') return _invDay(v);
-  if (col === 'description') return String(v || '').trim().slice(0, 300);
-  if (col === 'note') return String(v || '').trim().slice(0, 1000);
-  return v;
-}
-
-function getInventoryItems() {
-  var sheet = _invItemsSheet(false);
+// Rows of the old "Inventory Items" tab.
+function _invLegacyItems() {
+  var sheet = SpreadsheetApp.openById(SHEET_ID).getSheetByName(INV_ITEMS_TAB);
   if (!sheet) return [];
   return sheetToObjects(sheet).filter(function (r) { return String(r.id || '').trim(); });
+}
+
+// Manual stock on hand, in the shape this tab has always used.
+function getInventoryItems() {
+  var have = {}, out = [];
+  _itmAll().forEach(function (x) {
+    if (String(x.shipment_id || '').trim()) return;
+    have[x.item_id] = true;
+    if (ITM_LIVE.indexOf(x.status) === -1) return;
+    out.push({ id: x.item_id, description: x.description, cost: x.cost, appraised: x.est_value, bin: x.bin,
+               acquired_date: _invDate(x.created_at) || '', note: x.note, created_at: x.created_at, channel: x.channel });
+  });
+  return out.concat(_invLegacyItems().filter(function (r) { return !have[String(r.id).trim()]; }));
+}
+
+// The form's fields → Items columns. The acquired date is the item's created_at.
+function _invToItem(data) {
+  var out = {};
+  INV_ITEMS_EDITABLE.forEach(function (k) {
+    if (data[k] === undefined) return;
+    if (k === 'acquired_date') {
+      var day = _invDay(data[k]);
+      if (day) out.created_at = day + 'T12:00:00.000Z';
+    } else if (k === 'appraised') out.est_value = _itmClean('est_value', data[k]);
+    else if (k === 'bin') out.bin = String(data[k] === null ? '' : data[k]).trim().slice(0, 20);
+    else out[k] = _itmClean(k, data[k]);
+  });
+  return out;
 }
 
 function addInventoryItem(data) {
   data = data || {};
   if (!String(data.description || '').trim()) return { success: false, error: 'description required' };
-  var sheet = _invItemsSheet(true);
-  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-  var id = nextId(sheet, 'INV-', headers.indexOf('id'));
-  var row = headers.map(function (h) {
-    if (h === 'id') return id;
-    if (h === 'created_at') return new Date().toISOString();
-    if (INV_ITEMS_EDITABLE.indexOf(h) >= 0) return _invItemValue(h, data[h]);
-    return '';
+  return _itmLocked(function () {
+    var converted = _itmConvertManual();
+    var all = _itmAll(), max = 0;
+    all.forEach(function (x) { var m = String(x.item_id).match(/^INV-(\d+)$/); if (m) max = Math.max(max, parseInt(m[1], 10)); });
+    var row = _invToItem(data);
+    row.item_id = 'INV-' + String(max + 1).padStart(3, '0');
+    row.shipment_id = '';
+    row.status = 'ready';
+    _itmAppend([row], all);
+    _itmMirror(converted.concat([row]));
+    Logger.log('addInventoryItem ' + row.item_id + ' · bin ' + row.bin);
+    return { success: true, id: row.item_id };
   });
-  sheet.appendRow(row);
-  Logger.log('addInventoryItem ' + id + ' · bin ' + _invItemValue('bin', data.bin));
-  return { success: true, id: id };
 }
 
 function updateInventoryItem(id, updates) {
   id = String(id || '').trim();
   if (!id) return { success: false, error: 'id required' };
-  updates = updates || {};
-  var sheet = _invItemsSheet(false);
-  if (!sheet) return { success: false, error: 'no ' + INV_ITEMS_TAB + ' tab' };
-  var data = sheet.getDataRange().getValues();
-  var headers = data[0];
-  var idIdx = headers.indexOf('id');
-  for (var r = 1; r < data.length; r++) {
-    if (String(data[r][idIdx]).trim() !== id) continue;
-    var written = [];
-    Object.keys(updates).forEach(function (key) {
-      if (INV_ITEMS_EDITABLE.indexOf(key) < 0) return;
-      if (key === 'description' && !String(updates[key] || '').trim()) return;
-      var col = headers.indexOf(key);
-      if (col < 0) return;
-      sheet.getRange(r + 1, col + 1).setValue(_invItemValue(key, updates[key]));
-      written.push(key);
-    });
-    Logger.log('updateInventoryItem ' + id + ' → ' + written.join(', '));
-    return { success: true, id: id, updated: written };
-  }
-  return { success: false, error: 'item ' + id + ' not found' };
+  return _itmLocked(function () {
+    var converted = _itmConvertManual();
+    if (converted.length) SpreadsheetApp.flush();
+    var x = _itmFind(id);
+    if (!x || String(x.shipment_id || '').trim()) return { success: false, error: 'item ' + id + ' not found' };
+    var patch = _invToItem(updates || {});
+    if (patch.description === '') delete patch.description;
+    _itmPatch(x, patch);
+    _itmMirror(converted.filter(function (c) { return c.item_id !== id; }).concat([x]));
+    Logger.log('updateInventoryItem ' + id + ' → ' + Object.keys(patch).join(', '));
+    return { success: true, id: id, updated: Object.keys(patch) };
+  });
 }
 
 function handleAddInventoryItem(parsed) {

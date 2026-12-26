@@ -31,10 +31,10 @@ const SUPA_KEY =
   process.env.SUPABASE_KEY ||
   '';
 
-const ALLOWED_TABLES = new Set(['customers', 'shipments']);
+const ALLOWED_TABLES = new Set(['customers', 'shipments', 'items']);
 
 // Sheet's id column → Postgres legacy_id
-const ID_COL = { customers: 'customer_id', shipments: 'shipment_id' };
+const ID_COL = { customers: 'customer_id', shipments: 'shipment_id', items: 'item_id' };
 
 let columnCache = {};   // table → string[]; persists across warm invocations
 
@@ -131,6 +131,47 @@ async function upsert(table, row) {
   return true;
 }
 
+// Items come in batches: { rows: [...sheet rows], deletes: [...item ids] }.
+// Deletes run first. shipment_id is a bigint FK here and 'SHP-123' in the
+// sheet; stock that never was a shipment has none.
+async function syncItems(rows, deletes) {
+  const cols = await getColumns('items');   // throws until docs/items-table.sql has been run
+  const inList = (ids) => `in.(${ids.map((id) => `"${String(id).replace(/["\\]/g, '')}"`).join(',')})`;
+
+  if (deletes.length) {
+    const r = await fetch(`${SUPA_URL}/rest/v1/items?legacy_id=${encodeURIComponent(inList(deletes))}`,
+      { method: 'DELETE', headers: headers({ Prefer: 'return=minimal' }) });
+    if (!r.ok) throw new Error(`delete items ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  }
+  if (!rows.length) return;
+
+  const pk = {};
+  const ships = [...new Set(rows.map((r) => r.shipment_id).filter(Boolean))];
+  if (ships.length) {
+    const r = await fetch(`${SUPA_URL}/rest/v1/shipments?select=id,legacy_id&legacy_id=${encodeURIComponent(inList(ships))}`,
+      { headers: headers() });
+    if (!r.ok) throw new Error(`resolve shipments ${r.status}`);
+    for (const x of await r.json()) pk[x.legacy_id] = x.id;
+  }
+  // An item whose shipment hasn't reached Postgres waits for the nightly pass.
+  const shaped = rows.map((row) => {
+    const out = {};
+    for (const [k, v] of Object.entries(row)) {
+      const target = k === 'item_id' ? 'legacy_id' : k;
+      if (cols.includes(target)) out[target] = clean(v);
+    }
+    out.shipment_id = pk[row.shipment_id] ?? null;
+    return out;
+  }).filter((out, i) => out.legacy_id && (out.shipment_id !== null || !rows[i].shipment_id));
+  if (!shaped.length) return;
+  const r = await fetch(`${SUPA_URL}/rest/v1/items?on_conflict=legacy_id`, {
+    method: 'POST',
+    headers: headers({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+    body: JSON.stringify(shaped),
+  });
+  if (!r.ok) throw new Error(`upsert items ${r.status}: ${(await r.text()).slice(0, 300)}`);
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
@@ -181,6 +222,16 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, rows: out, fields: want });
     } catch (err) {
       console.error('pg-mirror fingerprint', err);
+      return res.status(500).json({ error: String(err.message || err) });
+    }
+  }
+
+  if (table === 'items') {
+    try {
+      await syncItems(Array.isArray(body.rows) ? body.rows : [], Array.isArray(body.deletes) ? body.deletes : []);
+      return res.status(200).json({ ok: true });
+    } catch (err) {
+      console.error('pg-mirror items', err);
       return res.status(500).json({ error: String(err.message || err) });
     }
   }

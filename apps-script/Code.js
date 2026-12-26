@@ -353,6 +353,7 @@ function doPost(e) {
       'getMarketingRoiRecords',
       'getInventoryByBin','setListing','setInventoryPlan',
       'addInventoryItem','updateInventoryItem',
+      'upsertItems','addItem','updateItem','deleteItem','returnItem','confirmItems',
       'getLeadPhotos',
     ];
     if (CRM_WRITE_ACTIONS.indexOf(action) !== -1) {
@@ -391,6 +392,13 @@ function doPost(e) {
     if (action === 'setInventoryPlan')  return jsonResponse(handleSetInventoryPlan(parsed));
     if (action === 'addInventoryItem')    return jsonResponse(handleAddInventoryItem(parsed));
     if (action === 'updateInventoryItem') return jsonResponse(handleUpdateInventoryItem(parsed));
+    // ── Item-level inventory (items.gs) ──
+    if (action === 'upsertItems')   return jsonResponse(handleUpsertItems(parsed));
+    if (action === 'addItem')       return jsonResponse(handleAddItem(parsed));
+    if (action === 'updateItem')    return jsonResponse(handleUpdateItem(parsed));
+    if (action === 'deleteItem')    return jsonResponse(handleDeleteItem(parsed));
+    if (action === 'returnItem')    return jsonResponse(handleReturnItem(parsed));
+    if (action === 'confirmItems')  return jsonResponse(handleConfirmItems(parsed));
     if (action === 'getAdSpend')      return jsonResponse({ success: true, rows: getAdSpend(parsed) });
     if (action === 'addAdSpend')      return jsonResponse(handleAddAdSpend(parsed));
     if (action === 'deleteAdSpend')   return jsonResponse(handleDeleteAdSpend(parsed));
@@ -879,7 +887,7 @@ function doGet(e) {
   var action = (e && e.parameter && e.parameter.action) || '';
 
   var READ_ACTIONS = ['getCustomers','getShipments','getShipmentsLite',
-    'getShipmentAttribution','getContactLog','getLatestInspectionNote','getPhotos','getSales','funnel_by_day'];
+    'getShipmentAttribution','getContactLog','getLatestInspectionNote','getPhotos','getSales','funnel_by_day','getItems'];
   if (READ_ACTIONS.indexOf(action) !== -1) {
     var key = (e && e.parameter && e.parameter.key) || '';
     if (!CRM_SECRET_KEY || key !== CRM_SECRET_KEY) {
@@ -898,6 +906,7 @@ function doGet(e) {
   if (action === 'getPhotos')    return jsonResponse(getPhotos(e.parameter.shipment_id || null));
   if (action === 'getSales')     return jsonResponse({ success: true, sales: getSales() });
   if (action === 'funnel_by_day') return jsonResponse(funnelByDay(e.parameter));   // arrivals.gs
+  if (action === 'getItems')     return jsonResponse(handleGetItems(e.parameter.shipment_id || null));   // items.gs
 
   return ContentService
     .createTextOutput(JSON.stringify({ status: 'ok' }))
@@ -2062,6 +2071,10 @@ function updateShipment(shipmentId, updates) {
         catch (flexErr) { Logger.log('Flex enqueue error (non-fatal): ' + flexErr); }
       }      
       try { pgMirrorShipment(shipmentId); } catch (e) { Logger.log('pg mirror (non-fatal): ' + e); }
+      // Dec 26: a shipment's items sit in its bin (items.gs).
+      if (updates.bin_number !== undefined) {
+        try { itemsSyncBin(shipmentId, updates.bin_number); } catch (e) { Logger.log('items bin sync (non-fatal): ' + e); }
+      }
       return true;
     }
   }
