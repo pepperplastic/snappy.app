@@ -90,6 +90,22 @@ function _invBinSort(a, b) {
   return String(a).localeCompare(String(b));
 }
 
+// What itmShipmentView divides up: the shipment's paid and appraised less its
+// ordinary partial sales. Melt rows are NOT taken off here, because the melted
+// items themselves come off in the view; doing both would count them twice.
+function _invShelfTotals(s, ss8, now) {
+  var purchased = itmHold(s, now).purchased;
+  var fullPaid = purchased ? (parseFloat(s.purchase_price) || 0) : 0;
+  var partial = !!(ss8 && ss8.sales.length);
+  var paid = partial && purchased ? ss8.shelf_cost : fullPaid;
+  return {
+    purchased: purchased, paid: paid,
+    appraised: partial ? ss8.shelf_appraised : (parseFloat(s.appraised_value) || 0),
+    has_appraised: String(s.appraised_value === undefined || s.appraised_value === null ? '' : s.appraised_value).trim() !== '',
+    ratio: (partial && fullPaid > 0) ? paid / fullPaid : 1,
+  };
+}
+
 function getInventoryByBin() {
   var ss = SpreadsheetApp.openById(SHEET_ID);
 
@@ -143,25 +159,14 @@ function getInventoryByBin() {
 
     var arrived = _invDate(s.received_at);
     var paidDate = hold.paid_date, holdClears = hold.clears;
-    var paid = purchased ? (parseFloat(s.purchase_price) || 0) : 0;
-    var appraised = parseFloat(s.appraised_value) || 0;
-    var fullPaid = paid;
-    // Partly sold: what's left of it, not the whole shipment.
-    if (partialSales) {
-      if (purchased) paid = ss8.remaining_cost;
-      appraised = ss8.remaining_appraised;
-    }
     var ready = hold.ready;
     var holdDaysLeft = (purchased && holdClears) ? Math.max(0, Math.ceil((holdClears.getTime() - now.getTime()) / 86400000)) : null;
 
-    var view = itmShipmentView(s, itemsByShip[id] || [], {
-      purchased: purchased, paid: paid, appraised: appraised,
-      has_appraised: String(s.appraised_value === undefined || s.appraised_value === null ? '' : s.appraised_value).trim() !== '',
-      ratio: (partialSales && fullPaid > 0) ? paid / fullPaid : 1,
-    });
+    // Partly sold: what's left of it, not the whole shipment.
+    var view = itmShipmentView(s, itemsByShip[id] || [], _invShelfTotals(s, ss8, now));
     if (!view.length) return;   // every item went back or moved on
-    paid = _itmSum(view, function (x) { return x.cost; });
-    appraised = _itmSum(view, function (x) { return x.est_value; });
+    var paid = _itmSum(view, function (x) { return x.cost; });
+    var appraised = _itmSum(view, function (x) { return x.est_value; });
 
     view.forEach(function (it) { (bins[key] = bins[key] || []).push({
       bin: key,

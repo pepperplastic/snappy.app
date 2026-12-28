@@ -715,9 +715,13 @@ function getMarketingRoi(parsed) {
     else Logger.log('ROI inventory value: ' + (invRes && invRes.error));
   } catch (e) { Logger.log('ROI inventory value unavailable: ' + e); }
 
+  // Items at the refiner, not settled yet: not in inventory_value, shown beside it.
+  var inLots = { count: 0, cost: 0 };
+  try { inLots = lotsInTransit(); } catch (e) { Logger.log('ROI in-lots figure unavailable: ' + e); }
+
   var out = {
     success: true, from: from, to: to, mature_days: matureDays, exclude_over: excludeOver, generated_at: now.toISOString(),
-    inventory_value: invValue, inventory_count: invCount,
+    inventory_value: invValue, inventory_count: invCount, in_lots_cost: inLots.cost, in_lots_count: inLots.count,
     excluded: excluded, index_source: idx.source,
     excluded_tests: { count: testsExcluded.length, emails: testsExcluded.sort() },
     repeat_sources: Object.keys(repeatSources).map(function (k) { return repeatSources[k]; }).sort(function (a, b) { return b.fulfilled - a.fulfilled; }),

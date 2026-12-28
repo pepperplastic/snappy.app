@@ -2507,9 +2507,13 @@ function ShipmentSales({shipment, allShipments}) {
   if (!mine.length) return null;
   const shipById = {}; (allShipments||[]).forEach(s=>shipById[s.shipment_id]=s); shipById[shipment.shipment_id]=shipment;
   const st = salesStateIndex(sales, shipById)[shipment.shipment_id];
+  // Melt proceeds for the shipment = the sum of its melted items' rows.
+  const melts = mine.filter(x=>x.sale_type==="melt");
+  const meltTotal = melts.reduce((t,x)=>t+(parseFloat(x.amount)||0),0);
   return <div style={{background:"#FFF8EE",borderRadius:6,padding:"8px 12px",border:`1px solid ${G.gold}40`}}>
     <div style={{fontSize:10,fontWeight:700,color:G.gold,letterSpacing:"0.08em",textTransform:"uppercase",marginBottom:6}}>
       Sales ({mine.length}){st ? (st.closed ? " · closed out" : ` · open — ${fmt$(st.remaining_cost)} cost / ${fmt$(Math.round(st.remaining_appraised))} appraised left`) : ""}
+      {melts.length ? ` · melt proceeds ${fmt$(Math.round(meltTotal*100)/100)}` : ""}
     </div>
     {mine.sort((a,b)=>new Date(a.sale_date||a.created_at)-new Date(b.sale_date||b.created_at)).map(x=>{
       const cb = saleNum(x.cost_basis);
@@ -2712,6 +2716,7 @@ function ItemsPanel({shipment, items, logs, onAction, onAdjust}){
           </div>
           <div style={{color:G.muted,marginTop:2}}>
             {itemSpec(x)} · est. {itemMoney(itemNum(x.est_value))}{String(x.cost)!==""?` · cost ${itemMoney(itemNum(x.cost))}`:""} · {itemChannelLabel(x.channel)}
+            {x.lot_id?` · ${x.lot_id}`:""}{x.status==="melted"?` · proceeds ${itemMoney(itemNum(x.proceeds))}`:""}
           </div>
           {editId===x.item_id&&isLive&&<ItemEditor item={x} choices={choices} busy={busy} onCancel={()=>setEditId(null)}
             onSave={async updates=>{ if(await run({action:"updateItem",item_id:x.item_id,updates})) setEditId(null); }}/>}
@@ -5174,9 +5179,11 @@ function SalesTab({shipments, customers}) {
   //   discretionary — gifted or kept. Realized, not projected: the item left
   //                   inventory at a known value, so it counts in gross and
   //                   profit. No marketplace fee — nothing was listed or sold.
+  //   melt          — one item of a settled refiner lot (Inventory → Lots writes
+  //                   these). Real money; edited nowhere but the lot.
   function saleType(sale) {
     const t = String(sale.sale_type || "").toLowerCase().trim();
-    return (t === "loss" || t === "expected" || t === "discretionary") ? t : "sale";
+    return (t === "loss" || t === "expected" || t === "discretionary" || t === "melt") ? t : "sale";
   }
 
   function summarizeSale(sale) {
@@ -5196,10 +5203,11 @@ function SalesTab({shipments, customers}) {
     // used up — so several partial sales of one shipment add up to its paid
     // amount once, never once per row. Blank (pre-migration) = whole shipment.
     const cb = saleNum(sale.cost_basis);
-    if (ships.length > 0 && cb !== null) totalCost = cb;
+    // A melt row always knows its cost, even for stock that never was a shipment.
+    if ((ships.length > 0 || type === "melt") && cb !== null) totalCost = cb;
     // No linked shipments (refiner, bulk melt, or simply unmatched) → impute
     // cost at the assumed margin.
-    if (isRefinerSale(sale) && !hasManual && revenue > 0) {
+    if (isRefinerSale(sale) && !hasManual && revenue > 0 && type !== "melt") {
       assumedPct = saleAssumedMarginPct(sale);
       totalCost = revenue * (1 - assumedPct/100);
       imputed = true;
@@ -5296,7 +5304,7 @@ function SalesTab({shipments, customers}) {
 
     {/* Type filter + the two side ledgers kept out of actuals */}
     <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:14,flexWrap:"wrap"}}>
-      {[["all","All"],["sale","Sales"],["loss","Losses"],["expected","Expected"],["discretionary","Discretionary"]].map(([v,label])=>{
+      {[["all","All"],["sale","Sales"],["melt","Melt"],["loss","Losses"],["expected","Expected"],["discretionary","Discretionary"]].map(([v,label])=>{
         const on = typeFilter===v;
         const n = v==="all" ? sales.length : sales.filter(x=>saleType(x)===v).length;
         return <button key={v} onClick={()=>setTypeFilter(v)} style={{
@@ -5355,6 +5363,8 @@ function SalesTab({shipments, customers}) {
                ? <span style={{background:"#E8F0FF",color:G.blue,borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:700,marginLeft:6}}>EXPECTED</span>
                : s.type==="discretionary"
                ? <span style={{background:"#F3E8FF",color:G.purple,borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:700,marginLeft:6}}>DISCRETIONARY</span>
+               : s.type==="melt"
+               ? <span style={{background:"#FFF4E0",color:G.orange,borderRadius:4,padding:"1px 6px",fontSize:10,fontWeight:700,marginLeft:6}}>MELT</span>
                : null;
              return <Fragment key={sale.sale_id}>{groupHead}<tr style={{borderBottom:`1px solid ${G.border}`,fontSize:13,background:tint}}>
                <td style={{padding:"10px 12px",color:G.muted,borderLeft:group?`3px solid ${G.gold}`:undefined}}>{fmtSaleDate(sale.sale_date || sale.created_at)}</td>
@@ -5383,12 +5393,13 @@ function SalesTab({shipments, customers}) {
                </td>
                <td style={{padding:"10px 12px",textAlign:"right",fontSize:12,color:G.muted}}>{s.margin!==null?s.margin.toFixed(0)+"%":"—"}{s.imputed && <span style={{color:G.gold,fontWeight:700}}>*</span>}</td>
                <td style={{padding:"10px 12px",textAlign:"right"}}>
+                 {s.type==="melt" ? <span style={{fontSize:11,color:G.muted}} title="Written when the lot was settled">from lot</span> : <>
                  <Btn v="ghost" small onClick={()=>setEditingSale(sale)}>Edit</Btn>
                  <Btn v="ghost" small onClick={async()=>{
                    if(!confirm("Delete this sale?")) return;
                    const r = await apiPost({action:"deleteSale",sale_id:sale.sale_id});
                    if(r?.success) loadSales(); else alert("Delete failed: "+(r?.error||"unknown"));
-                 }}>Delete</Btn>
+                 }}>Delete</Btn></>}
                </td>
              </tr></Fragment>;
            })}
@@ -6482,7 +6493,7 @@ function computeRealizedMargin(sales, shipments, excludeOver, inventoryRec) {
   const PURCHASED = ["complete","pending_payment","pending_leadsonline"];
   const shipById = {}; shipments.forEach(s=>{ shipById[s.shipment_id]=s; });
   const isExcluded = s => excludeOver>0 && (parseFloat(s.purchase_price)||0) > excludeOver;
-  const typeOf = sale => { const t=String(sale.sale_type||"").toLowerCase().trim(); return (t==="loss"||t==="expected"||t==="discretionary")?t:"sale"; };
+  const typeOf = sale => { const t=String(sale.sale_type||"").toLowerCase().trim(); return (t==="loss"||t==="expected"||t==="discretionary"||t==="melt")?t:"sale"; };
 
   let gross=0, fees=0, expected=0, lossCost=0, excludedSales=0;
   sales.forEach(sale=>{
@@ -6502,8 +6513,9 @@ function computeRealizedMargin(sales, shipments, excludeOver, inventoryRec) {
     // to `expected`, never gross, and no fee comes off it.
     if (t==="sale") expected += Math.max(0, parseFloat(sale.expected_extra)||0);
     // Discretionary items were gifted or kept — realized like a sale, but never
-    // listed, so no marketplace fee comes off them.
-    if (t!=="discretionary" && /ebay/i.test(String(sale.buyer_name||""))) fees += amt*(EBAY_FEE_PCT/100);
+    // listed, so no marketplace fee comes off them. Melt proceeds count in gross
+    // and carry no fee either.
+    if (t==="sale" && /ebay/i.test(String(sale.buyer_name||""))) fees += amt*(EBAY_FEE_PCT/100);
   });
 
   let paid=0, purchases=0, excludedPaid=0;
@@ -6827,9 +6839,9 @@ function RoiTab({shipments}) {
             ? `What we paid customers for every shipment the business has bought — stage pending payment, pending LeadsOnline or complete, all-time — plus the typed cost of loss rows with no linked shipment. ${tipOutlier}`
             : `What we paid customers for the purchases in this slice, summed from each shipment's purchase price. ${tipOutlier}`],
         ["Gross sales", show(grossV, v=>money(v)),
-          mark(R ? ("sale + discretionary"+(R.expected>0?` · incl. ${money(R.expected)} expected`:"")) : "appraised value of this slice"),
+          mark(R ? ("sale + melt + discretionary"+(R.expected>0?` · incl. ${money(R.expected)} expected`:"")) : "appraised value of this slice"),
           R
-            ? `Sum of the amount on Sales tab rows of type sale and discretionary — gifted or kept items are realized, so they count; loss rows never do. Gross means before fees.${R.expected>0?` It also carries ${money(R.expected)} expected — expected-type rows plus the expected back end on sale rows — which is money not yet received.`:""} All-time and business-wide.`
+            ? `Sum of the amount on Sales tab rows of type sale, melt (settled refiner lots) and discretionary — gifted or kept items are realized, so they count; loss rows never do. Gross means before fees.${R.expected>0?` It also carries ${money(R.expected)} expected — expected-type rows plus the expected back end on sale rows — which is money not yet received.`:""} All-time and business-wide.`
             : "On the appraised basis there are no sales to total, so this is the appraised value of the purchased shipments in the filtered slice — what they're worth to us, not what anything sold for."],
         ["Fees", show(feesV, v=>"−"+money(v)),
           mark(R ? `${EBAY_FEE_PCT}% on eBay sales` : "not applicable"),
@@ -6839,7 +6851,7 @@ function RoiTab({shipments}) {
         ["Inventory", show(invV, v=>money(v)),
           mark(R ? `${data.inventory_count||0} owned item${(data.inventory_count||0)===1?"":"s"} · appraised` : "whole-business figure"),
           R
-            ? "Live from the Inventory tab's own rule: the appraised value of everything we've bought that hasn't sold and still sits in a bin, plus manual items added on the Inventory tab. A purchase with a blank appraisal adds nothing, so this reads low until those are graded."
+            ? `Live from the Inventory tab's own rule: the appraised value of everything we've bought that hasn't sold and still sits in a bin, plus manual items added on the Inventory tab. A purchase with a blank appraisal adds nothing, so this reads low until those are graded.${data.in_lots_cost===undefined?"":` In lots (at cost): ${money(data.in_lots_cost)} across ${data.in_lots_count} item${data.in_lots_count===1?"":"s"} in unsettled refiner lots, not included here.`}`
             : "Inventory on hand is a whole-business figure with no source or date to filter by, so it's left out of a filtered slice — and out of the appraised margin, which is already appraised minus paid."],
         ["Shipping", show(shipV, v=>"−"+money(v)),
           mark(R ? `${allShipping.arrived} in × $${ROI_SHIP_IN} + ${Math.max(0,allShipping.arrived-allShipping.purchased)} returns × $${ROI_SHIP_RET}`
@@ -7643,6 +7655,152 @@ function listedDays(x){ const t=new Date(x.listed_at).getTime(); return isNaN(t)
 const INV_PLANS = [["","—"],["ebay","eBay list"],["melt","Melt"],["beached","Beached Gold"],["hold","Hold"]];
 const invPlanLabel = p => (INV_PLANS.find(([v])=>v===p)||[])[1] || p;
 
+// ── Refiner lots (Dec 28) — backend apps-script/lots.js ───────────────────
+// The only typed amount is the settlement; refiner and tracking are optional.
+const LOT_CHANNELS = ["gold_scrap","scrap"];
+const TROY_OZ_G = 31.1035;
+// Last resort when /api/metals is down. Same figures as FALLBACK_SPOT in App.jsx.
+const LOT_FALLBACK_SPOT = { gold_oz:3600, silver_oz:43, platinum_oz:1335, source:"fallback" };
+async function fetchLotSpot(){
+  try{
+    const r=await fetch("/api/metals"), d=r.ok?await r.json():null;
+    if(d&&d.gold_oz&&d.silver_oz) return {...LOT_FALLBACK_SPOT, ...d, source:d.source||"live"};
+  }catch(e){ console.warn("spot price unavailable:",e); }
+  return LOT_FALLBACK_SPOT;
+}
+// Metal value of one item at spot; null when its weight, karat or metal can't say.
+function lotItemMelt(x, spot){
+  const w=itemNum(x.weight_g), k=itemNum(x.karat);
+  if(!(w>0)||!(k>0)||k>1000) return null;
+  const metal=x.metal||(k<=24?"gold":k===925?"silver":""), oz=spot[metal+"_oz"];
+  return oz ? w*(k<=24?k/24:k/1000)*oz/TROY_OZ_G : null;
+}
+function lotSummary(lot, spot){
+  const grams={}; let payout=0, unpriced=0, cost=0, noWeight=0;
+  lot.items.forEach(x=>{
+    cost+=itemNum(x.cost);
+    const w=itemNum(x.weight_g), k=String(x.karat||"");
+    if(w>0){ const key=k?(parseFloat(k)<=24?k+"K":k):"no karat"; grams[key]=(grams[key]||0)+w; } else noWeight++;
+    const v=lotItemMelt(x,spot); if(v===null) unpriced++; else payout+=v;
+  });
+  const parts=Object.keys(grams).sort((a,b)=>(parseFloat(a)||9999)-(parseFloat(b)||9999)).map(k=>`${k} ${Math.round(grams[k]*100)/100}g`);
+  if(noWeight) parts.push(`${noWeight} no weight`);
+  return {cost, payout:Math.round(payout*100)/100, unpriced, grams:parts.join(" · ")||"—"};
+}
+function printLotManifest(lot, sum){
+  const n=v=>itemNum(v), cell=(v,r)=>`<td${r?' class="r"':""}>${addrEsc(v)}</td>`;
+  const rows=lot.items.map(x=>`<tr>${cell(x.item_id)}${cell(x.description)}${cell(x.shipment_id||"—")}${cell(x.customer||"—")}${cell(x.metal||"—")}${cell(x.karat||"—")}${cell(n(x.weight_g)>0?n(x.weight_g):"—",1)}${cell(itemMoney(n(x.cost)),1)}</tr>`).join("");
+  const w=window.open("","_blank","width=900,height=800");
+  if(!w){ alert("Popup blocked — allow popups for this site to print the manifest."); return; }
+  w.document.open();
+  w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${addrEsc(lot.lot_id)} manifest</title><style>
+    body{font:12px/1.4 Helvetica,Arial,sans-serif;color:#000;margin:24px} h1{font-size:18px;margin:0 0 4px} p{margin:0 0 12px;color:#444}
+    table{width:100%;border-collapse:collapse} th,td{text-align:left;padding:5px 6px;border-bottom:1px solid #ccc} .r{text-align:right}
+    tr{break-inside:avoid} @media print{button{display:none} body{margin:0}}</style></head><body>
+    <button onclick="window.print()">Print</button>
+    <h1>${addrEsc(lot.lot_id)} · ${addrEsc(itemChannelLabel(lot.kind))}</h1>
+    <p>${lot.items.length} item${lot.items.length===1?"":"s"} · ${addrEsc(sum.grams)} · cost ${itemMoney(sum.cost)}${lot.refiner?" · "+addrEsc(lot.refiner):""}${lot.tracking?" · tracking "+addrEsc(lot.tracking):""}</p>
+    <table><thead><tr><th>Item</th><th>Description</th><th>Shipment</th><th>Customer</th><th>Metal</th><th>Karat</th><th class="r">Weight g</th><th class="r">Cost</th></tr></thead><tbody>${rows}</tbody></table>
+    </body></html>`);
+  w.document.close(); w.focus();
+}
+
+function LotsView({lots, onChanged, onOpenShipment}){
+  const [spot,setSpot]=useState(null);
+  const [openId,setOpenId]=useState(null);
+  const [busy,setBusy]=useState(false);
+  const [form,setForm]=useState(null);   // {type:"ship",refiner,tracking} | {type:"settle",amount}
+  useEffect(()=>{ let live=true; fetchLotSpot().then(s=>{ if(live) setSpot(s); }); return ()=>{live=false;}; },[]);
+
+  async function send(body){
+    setBusy(true);
+    try{
+      const r=await apiPost(body);
+      if(r&&r.success){ setForm(null); await onChanged(); }
+      else alert("Couldn't save "+body.lot_id+": "+((r&&r.error)||"no response"));
+    }catch(e){ alert("Couldn't save "+body.lot_id+": "+(e.message||e)); }
+    setBusy(false);
+  }
+  const amount = form&&form.type==="settle" ? String(form.amount).replace(/[$,\s]/g,"") : "";
+  const amountOk = /^\d+(\.\d{1,2})?$/.test(amount);
+  function settle(lot,sum){
+    if(!amountOk) return;
+    if(!confirm(`Settle ${lot.lot_id} for ${itemMoney(parseFloat(amount))}?\n\n${lot.items.length} item${lot.items.length===1?"":"s"}, cost ${itemMoney(sum.cost)}. This records the proceeds in Sales and can't be undone here.`)) return;
+    send({action:"settleLot", lot_id:lot.lot_id, amount, expected_payout:sum.payout});
+  }
+
+  const th={padding:"8px 10px",fontSize:11,color:G.muted,fontWeight:700,letterSpacing:"0.05em",textTransform:"uppercase",textAlign:"left"};
+  const td={padding:"9px 10px",fontSize:13,borderTop:`1px solid ${G.border}`,textAlign:"left"};
+  const right={textAlign:"right"};
+  const inp={padding:"6px 9px",fontSize:13,border:`1px solid ${G.border}`,borderRadius:6};
+  const col={open:G.blue,shipped:G.orange,settled:G.green};
+  if(!lots.length) return <div style={{padding:48,textAlign:"center",color:G.muted,background:"#fff",borderRadius:10,border:`1px solid ${G.border}`,fontSize:14}}>
+    No lots yet. Tick ready gold scrap or scrap items on the By age or By bin view, then Add to lot.</div>;
+  if(!spot) return <div style={{color:G.muted}}>Loading…</div>;
+
+  const ordered=[...lots].sort((a,b)=>String(b.lot_id).localeCompare(String(a.lot_id),undefined,{numeric:true}));
+  return <div>
+    <div style={{fontSize:11,color:G.muted,marginBottom:8}}>
+      Expected payout is the metal value at spot, before the refiner's cut: gold {itemMoney(spot.gold_oz)}/oz, silver {itemMoney(spot.silver_oz)}/oz
+      {spot.source==="fallback"&&<b style={{color:G.orange}}> (live prices unavailable, using fallback spot)</b>}
+    </div>
+    <div style={{background:"#fff",border:`1px solid ${G.border}`,borderRadius:10,overflowX:"auto"}}>
+      <table style={{width:"100%",borderCollapse:"collapse"}}>
+        <thead><tr><th style={th}>Lot</th><th style={th}>Kind</th><th style={{...th,...right}}>Items</th><th style={th}>Grams by karat</th>
+          <th style={{...th,...right}}>Cost</th><th style={{...th,...right}}>Expected payout</th><th style={{...th,...right}}>Settled for</th><th style={th}>Status</th></tr></thead>
+        <tbody>{ordered.map(lot=>{
+          const sum=lotSummary(lot,spot), isOpen=openId===lot.lot_id;
+          // A settled lot keeps the expectation recorded when it shipped.
+          const expected=lot.status==="settled" ? (lot.expected_payout===""?null:itemNum(lot.expected_payout)) : sum.payout;
+          return <Fragment key={lot.lot_id}>
+            <tr onClick={()=>{ setOpenId(isOpen?null:lot.lot_id); setForm(null); }} style={{cursor:"pointer",background:isOpen?"#FBF8F3":"transparent"}}>
+              <td style={{...td,fontWeight:600}}>{isOpen?"▾":"▸"} {lot.lot_id}</td>
+              <td style={td}>{lot.historical?"Historical":itemChannelLabel(lot.kind)}</td>
+              <td style={{...td,...right}}>{lot.items.length}</td>
+              <td style={{...td,color:G.muted}}>{sum.grams}</td>
+              <td style={{...td,...right}}>{itemMoney(sum.cost)}</td>
+              <td style={{...td,...right}}>{expected===null?"—":itemMoney(expected)}
+                {lot.status!=="settled"&&sum.unpriced>0&&<div style={{fontSize:10,color:G.muted}} title="No usable weight, karat or metal on file">+ {sum.unpriced} not priced</div>}</td>
+              <td style={{...td,...right,fontWeight:600}}>{lot.status==="settled"?itemMoney(itemNum(lot.settlement_amount)):"—"}</td>
+              <td style={td}><span style={{fontSize:10,fontWeight:700,textTransform:"uppercase",color:col[lot.status]||G.muted}}>{lot.status}</span>
+                {(lot.refiner||lot.tracking)&&<div style={{fontSize:11,color:G.muted}}>{[lot.refiner,lot.tracking].filter(Boolean).join(" · ")}</div>}</td>
+            </tr>
+            {isOpen&&<tr><td colSpan={8} style={{...td,background:"#FBF8F3"}}>
+              <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:10}}>
+                <Btn v="ghost" small onClick={()=>printLotManifest(lot,sum)}>🖨 Print</Btn>
+                {lot.status==="open"&&<Btn v="blue" small disabled={busy} onClick={()=>setForm({type:"ship",refiner:"",tracking:""})}>Mark shipped</Btn>}
+                {lot.status!=="settled"&&<Btn v="gold" small disabled={busy} onClick={()=>setForm({type:"settle",amount:""})}>Enter settlement</Btn>}
+                {form&&form.type==="ship"&&lot.status==="open"&&<>
+                  <input value={form.refiner} onChange={e=>{const v=e.target.value;setForm(f=>({...f,refiner:v}));}} placeholder="Refiner (optional)" style={inp}/>
+                  <input value={form.tracking} onChange={e=>{const v=e.target.value;setForm(f=>({...f,tracking:v}));}} placeholder="Tracking (optional)" style={inp}/>
+                  <Btn v="green" small disabled={busy} onClick={()=>send({action:"markLotShipped",lot_id:lot.lot_id,refiner:form.refiner,tracking:form.tracking,expected_payout:sum.payout})}>{busy?"Saving…":"Confirm shipped"}</Btn>
+                  <Btn v="ghost" small onClick={()=>setForm(null)}>Cancel</Btn></>}
+                {form&&form.type==="settle"&&<>
+                  <input autoFocus inputMode="decimal" value={form.amount} onChange={e=>{const v=e.target.value;setForm(f=>({...f,amount:v}));}}
+                    onKeyDown={e=>{ if(e.key==="Enter"&&!busy) settle(lot,sum); }} placeholder="Settlement $" style={{...inp,width:130}}/>
+                  <Btn v="green" small disabled={busy||!amountOk} onClick={()=>settle(lot,sum)}>{busy?"Saving…":"Settle lot"}</Btn>
+                  <Btn v="ghost" small onClick={()=>setForm(null)}>Cancel</Btn></>}
+              </div>
+              <table style={{width:"100%",borderCollapse:"collapse",background:"#fff"}}>
+                <thead><tr><th style={th}>Item</th><th style={th}>Shipment</th><th style={th}>Customer</th><th style={th}>Metal</th><th style={th}>Karat</th>
+                  <th style={{...th,...right}}>Weight g</th><th style={{...th,...right}}>Cost</th>{lot.status==="settled"&&<th style={{...th,...right}}>Proceeds</th>}</tr></thead>
+                <tbody>{lot.items.map(x=><tr key={x.item_id}>
+                  <td style={td}>{x.description}<div style={{fontSize:10,color:G.muted}}>{x.item_id}</div></td>
+                  <td style={td}>{x.shipment_id?<a href="#" onClick={e=>{e.preventDefault();onOpenShipment&&onOpenShipment(x.shipment_id);}} style={{color:G.blue}}>{x.shipment_id}</a>:"—"}</td>
+                  <td style={td}>{x.customer||"—"}</td><td style={td}>{x.metal||"—"}</td><td style={td}>{x.karat||"—"}</td>
+                  <td style={{...td,...right}}>{itemNum(x.weight_g)>0?itemNum(x.weight_g):"—"}</td>
+                  <td style={{...td,...right}}>{itemMoney(itemNum(x.cost))}</td>
+                  {lot.status==="settled"&&<td style={{...td,...right,fontWeight:600}}>{itemMoney(itemNum(x.proceeds))}</td>}
+                </tr>)}</tbody>
+              </table>
+            </td></tr>}
+          </Fragment>;
+        })}</tbody>
+      </table>
+    </div>
+  </div>;
+}
+
 function InventoryTab({onOpenShipment}) {
   const isMobile = useIsMobile();
   const [data,setData]       = useState(null);
@@ -7657,7 +7815,11 @@ function InventoryTab({onOpenShipment}) {
   const [listing,setListing] = useState(null);   // rowKey of the row whose List form is open
   const [lForm,setLForm]     = useState({where:"eBay", other:"", price:"", url:""});
   const [moved,setMoved]     = useState({});      // shipment_id → new bin, applied locally until the next load
-  const [view,setView]       = useState("age");   // age | bin
+  const [view,setView]       = useState("age");   // age | bin | lots
+  // null = the backend has no lots yet (or the read failed): no checkboxes, no
+  // Lots view, and so no lot action is ever POSTed to a version without them.
+  const [lots,setLots]       = useState(null);
+  const [picked,setPicked]   = useState({});      // rowKey → true, ticked for Add to lot
   const [planF,setPlanF]     = useState("all");   // all | ebay | melt | beached | hold | none
   const [chanF,setChanF]     = useState("all");   // all | an ITEM_CHANNELS value
   // Manual items (Inventory Items tab): the add form and the one row open for edit.
@@ -7669,9 +7831,10 @@ function InventoryTab({onOpenShipment}) {
 
   const load = useCallback(async ()=>{
     setLoading(true); setErr("");
+    apiFetch({action:"getLots"}).then(r=>{ if(r&&r.success) setLots(r.lots||[]); }).catch(e=>console.warn("getLots:",e));
     try{
       const r=await apiPost({action:"getInventoryByBin"});
-      if(r&&r.success){ setData(r); setMoved({}); } else setErr((r&&r.error)||"Couldn't load inventory");
+      if(r&&r.success){ setData(r); setMoved({}); setPicked({}); } else setErr((r&&r.error)||"Couldn't load inventory");
     }catch(e){ setErr(e.message||String(e)); }
     setLoading(false);
   },[]);
@@ -7793,6 +7956,18 @@ function InventoryTab({onOpenShipment}) {
   };
   const rows = bin => (byBin[bin]||[]).filter(keep);
   const s = data?.summary;
+  // Ready and headed for the refiner: the only rows with a checkbox.
+  const canLot = x => !!x.ready && LOT_CHANNELS.includes(chanOf(x));
+  const pickedRows = Object.values(byBin).flat().filter(x=>picked[rowKey(x)]&&canLot(x)&&keep(x));
+  async function addPickedToLot(){
+    setBusy("__lot");
+    try{
+      const r = await apiPost({action:"addToLot", items:pickedRows.map(x=>({item_id:x.item_id||"", shipment_id:x.kind==="manual"?"":x.shipment_id}))});
+      if(r && r.success) await load();
+      else alert("Couldn't add to a lot: "+((r&&r.error)||"no response"));
+    }catch(e){ alert("Couldn't add to a lot: "+(e.message||e)); }
+    setBusy("");
+  }
   // Empty means the shelf really holds nothing — a shelf hidden by a filter is
   // not empty, it just has nothing matching.
   const emptyShelves = shelves.filter(b=>!(byBin[b]||[]).length);
@@ -7850,6 +8025,7 @@ function InventoryTab({onOpenShipment}) {
   const invTable = (items, binCol) =>
     <table style={{width:"100%",borderCollapse:"collapse"}}>
       <thead><tr>
+        {lots && <th style={{...th,width:20}}/>}
         {binCol && <th style={{...th,textAlign:"left"}}>Bin</th>}
         <th style={{...th,textAlign:"left"}}>SHP</th>
         <th style={{...th,textAlign:"left"}}>Customer</th>
@@ -7870,6 +8046,10 @@ function InventoryTab({onOpenShipment}) {
           style={{cursor:editing?"default":"pointer",opacity:busy===x.shipment_id?0.5:1}}
           onMouseEnter={e=>{ if(!editing) e.currentTarget.style.background="#FBF8F3"; }}
           onMouseLeave={e=>{ if(!editing) e.currentTarget.style.background="transparent"; }}>
+          {lots && <td style={{...td,cursor:"default"}} onClick={e=>e.stopPropagation()}>
+            {canLot(x) && <input type="checkbox" aria-label={"Select "+rowKey(x)} checked={!!picked[rowKey(x)]} disabled={busy==="__lot"}
+              onChange={e=>{ const on=e.target.checked; setPicked(p=>({...p,[rowKey(x)]:on})); }} style={{width:15,height:15,cursor:"pointer"}}/>}
+          </td>}
           {binCol && (editing ? binInput(x) : <td style={{...td,textAlign:"left",fontWeight:600}}>{x.bin}</td>)}
           <td style={{...td,textAlign:"left",fontWeight:600}}>
             {x.kind==="manual"
@@ -7920,7 +8100,7 @@ function InventoryTab({onOpenShipment}) {
           {editing && !binCol && binInput(x)}
         </tr>,
         editItem===x.shipment_id && x.kind==="manual" && <tr key={x.shipment_id+"_edit"}>
-          <td colSpan={(editing||binCol)?11:10} style={{...td,textAlign:"left",background:"#FBF8F3"}} onClick={e=>e.stopPropagation()}>
+          <td colSpan={((editing||binCol)?11:10)+(lots?1:0)} style={{...td,textAlign:"left",background:"#FBF8F3"}} onClick={e=>e.stopPropagation()}>
             {itemFields(eForm, setEForm)}
             <div style={{display:"flex",gap:8,marginTop:10,alignItems:"center"}}>
               <Btn v="gold" small disabled={busy===x.shipment_id || !eForm.description.trim()} onClick={()=>saveItem(x)}>
@@ -7932,7 +8112,7 @@ function InventoryTab({onOpenShipment}) {
           </td>
         </tr>,
         listing===rowKey(x) && <tr key={rowKey(x)+"_list"}>
-          <td colSpan={(editing||binCol)?11:10} style={{...td,textAlign:"left",background:"#F7FAFF"}} onClick={e=>e.stopPropagation()}>
+          <td colSpan={((editing||binCol)?11:10)+(lots?1:0)} style={{...td,textAlign:"left",background:"#F7FAFF"}} onClick={e=>e.stopPropagation()}>
             <div style={{display:"flex",alignItems:"flex-end",gap:10,flexWrap:"wrap"}}>
               <div>
                 <div style={{fontSize:10,color:G.muted,fontWeight:700,textTransform:"uppercase",marginBottom:4}}>Where</div>
@@ -7981,6 +8161,8 @@ function InventoryTab({onOpenShipment}) {
         <input type="checkbox" checked={readyOnly} onChange={e=>setReadyOnly(e.target.checked)} style={{width:15,height:15}}/>
         Ready only
       </label>
+      {lots && view!=="lots" && <Btn v="gold" small disabled={!pickedRows.length||!!busy} onClick={addPickedToLot}>
+        {busy==="__lot"?"Adding…":`Add to lot${pickedRows.length?` (${pickedRows.length})`:""}`}</Btn>}
       <Btn v={adding?"gold":"ghost"} small onClick={()=>setAdding(v=>!v)}>{adding?"Cancel add":"+ Add item"}</Btn>
       <Btn v={editing?"gold":"ghost"} small onClick={()=>setEditing(v=>!v)}>{editing?"✓ Done editing":"✎ Edit bins"}</Btn>
       <Btn v="ghost" small onClick={load} disabled={loading}>{loading?"…":"⟳ Refresh"}</Btn>
@@ -8037,11 +8219,12 @@ function InventoryTab({onOpenShipment}) {
 
     {data && <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,flexWrap:"wrap"}}>
       <span style={{fontSize:11,color:G.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.05em"}}>View</span>
-      {[["age","By age"],["bin","By bin"]].map(([v,label])=>{
+      {[["age","By age"],["bin","By bin"],...(lots?[["lots",`Lots${lots.length?` ${lots.length}`:""}`]]:[])].map(([v,label])=>{
         const on = view===v;
         return <button key={v} onClick={()=>setView(v)} style={{padding:"5px 14px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",
           background:on?G.teal:"transparent",color:on?"#fff":G.muted,border:`1px solid ${on?G.teal:G.border}`}}>{label}</button>;
       })}
+      {view!=="lots" && <>
       <span style={{fontSize:11,color:G.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.05em",marginLeft:8}}>Status</span>
       {[["all","All"],["owned","Owned"],["pending","Not yet purchased"],["listed","Listed"]].map(([v,label])=>{
         const on = status===v;
@@ -8069,9 +8252,11 @@ function InventoryTab({onOpenShipment}) {
       })}
       {filtered && <button onClick={()=>{setStatus("all");setWindow("any");setReadyOnly(false);setPlanF("all");setChanF("all");}}
         style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",background:"transparent",color:G.muted,border:`1px dashed ${G.border}`}}>Clear filters</button>}
+      </>}
     </div>}
 
-    {loading && !data ? <div style={{color:G.muted}}>Loading…</div> : <>
+    {loading && !data ? <div style={{color:G.muted}}>Loading…</div> :
+     view==="lots" && lots ? <LotsView lots={lots} onChanged={load} onOpenShipment={onOpenShipment}/> : <>
      {!shownBins.length && <div style={{padding:48,textAlign:"center",color:G.muted,background:"#fff",borderRadius:10,border:`1px solid ${G.border}`,marginBottom:16}}>
        <div style={{fontSize:32,marginBottom:12}}>📦</div>
        <div style={{fontSize:14}}>{filtered?"Nothing matches these filters.":"Every bin is empty."}</div>

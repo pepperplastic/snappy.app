@@ -354,6 +354,7 @@ function doPost(e) {
       'getInventoryByBin','setListing','setInventoryPlan',
       'addInventoryItem','updateInventoryItem',
       'upsertItems','addItem','updateItem','deleteItem','returnItem','confirmItems',
+      'addToLot','markLotShipped','settleLot',
       'getLeadPhotos',
     ];
     if (CRM_WRITE_ACTIONS.indexOf(action) !== -1) {
@@ -399,6 +400,10 @@ function doPost(e) {
     if (action === 'deleteItem')    return jsonResponse(handleDeleteItem(parsed));
     if (action === 'returnItem')    return jsonResponse(handleReturnItem(parsed));
     if (action === 'confirmItems')  return jsonResponse(handleConfirmItems(parsed));
+    // ── Refiner lots (lots.gs) ──
+    if (action === 'addToLot')       return jsonResponse(handleAddToLot(parsed));
+    if (action === 'markLotShipped') return jsonResponse(handleMarkLotShipped(parsed));
+    if (action === 'settleLot')      return jsonResponse(handleSettleLot(parsed));
     if (action === 'getAdSpend')      return jsonResponse({ success: true, rows: getAdSpend(parsed) });
     if (action === 'addAdSpend')      return jsonResponse(handleAddAdSpend(parsed));
     if (action === 'deleteAdSpend')   return jsonResponse(handleDeleteAdSpend(parsed));
@@ -887,7 +892,7 @@ function doGet(e) {
   var action = (e && e.parameter && e.parameter.action) || '';
 
   var READ_ACTIONS = ['getCustomers','getShipments','getShipmentsLite',
-    'getShipmentAttribution','getContactLog','getLatestInspectionNote','getPhotos','getSales','funnel_by_day','getItems'];
+    'getShipmentAttribution','getContactLog','getLatestInspectionNote','getPhotos','getSales','funnel_by_day','getItems','getLots'];
   if (READ_ACTIONS.indexOf(action) !== -1) {
     var key = (e && e.parameter && e.parameter.key) || '';
     if (!CRM_SECRET_KEY || key !== CRM_SECRET_KEY) {
@@ -906,6 +911,7 @@ function doGet(e) {
   if (action === 'getPhotos')    return jsonResponse(getPhotos(e.parameter.shipment_id || null));
   if (action === 'getSales')     return jsonResponse({ success: true, sales: getSales() });
   if (action === 'funnel_by_day') return jsonResponse(funnelByDay(e.parameter));   // arrivals.gs
+  if (action === 'getLots')      return jsonResponse(handleGetLots());   // lots.gs
   if (action === 'getItems')     return jsonResponse(handleGetItems(e.parameter.shipment_id || null));   // items.gs
 
   return ContentService
@@ -7073,13 +7079,15 @@ function _saleTrue(v) { return v === true || /^(true|yes|1)$/i.test(String(v || 
 function _r2(n) { return Math.round(n * 100) / 100; }
 
 // shipment_id → { sales:[...], sold_amount, cost_consumed, closed, remaining_cost, remaining_appraised, paid, appraised }
+// shelf_cost / shelf_appraised: the same "remaining" ignoring melt rows, for
+// getInventoryByBin, which takes melted pieces off item by item (lots.gs).
 // `sales` / `shipById` preloaded; `excludeSaleId` leaves one row out (editing it).
 function _salesStateIndex(sales, shipById, excludeSaleId) {
   var out = {};
   function st(id) {
     if (!out[id]) {
       var s = shipById[id] || {};
-      out[id] = { sales: [], sold_amount: 0, cost_consumed: 0, closed: false,
+      out[id] = { sales: [], sold_amount: 0, cost_consumed: 0, melt_cost: 0, closed: false,
                   paid: parseFloat(s.purchase_price) || 0, appraised: parseFloat(s.appraised_value) || 0 };
     }
     return out[id];
@@ -7108,6 +7116,7 @@ function _salesStateIndex(sales, shipById, excludeSaleId) {
                      sale_date: sale.sale_date || '', buyer_name: sale.buyer_name || '', bundle_size: ids.length });
       x.sold_amount += amt * share;
       x.cost_consumed += legacy ? x.paid : cb * share;
+      if (sale.sale_type === 'melt' && !legacy) x.melt_cost += cb * share;
       if (legacy || _saleTrue(sale.closes_shipment)) x.closed = true;
     });
   });
@@ -7116,6 +7125,10 @@ function _salesStateIndex(sales, shipById, excludeSaleId) {
     x.remaining_cost = _r2(Math.max(0, x.paid - x.cost_consumed));
     x.remaining_appraised = x.paid > 0 ? _r2(Math.max(0, x.appraised * (x.remaining_cost / x.paid)))
                                        : (x.cost_consumed > 0 ? 0 : x.appraised);
+    var otherCost = x.cost_consumed - x.melt_cost;
+    x.shelf_cost = _r2(Math.max(0, x.paid - otherCost));
+    x.shelf_appraised = x.paid > 0 ? _r2(Math.max(0, x.appraised * (x.shelf_cost / x.paid)))
+                                   : (otherCost > 0 ? 0 : x.appraised);
     x.sold_amount = _r2(x.sold_amount); x.cost_consumed = _r2(x.cost_consumed);
   });
   return out;

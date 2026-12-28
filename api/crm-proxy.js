@@ -57,6 +57,7 @@ const READ_ACTIONS = new Set([
   'crm_leads',
   'funnel_by_day',
   'getItems',
+  'getLots',
 ]);
 
 // doPost falls through to handleLeadIngestion for unknown actions, so an
@@ -78,6 +79,7 @@ const WRITE_ACTIONS = new Set([
   'getInventoryByBin', 'setListing', 'setInventoryPlan',
   'addInventoryItem', 'updateInventoryItem',
   'upsertItems', 'addItem', 'updateItem', 'deleteItem', 'returnItem', 'confirmItems',
+  'addToLot', 'markLotShipped', 'settleLot',
   'getLeadPhotos',
 ]);
 

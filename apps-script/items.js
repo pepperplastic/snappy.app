@@ -10,8 +10,9 @@
 //      the shipment wins: itmShipmentView scales the items to fit.
 //
 //  Status: inspected → on_hold (paid) → ready (30 days after the purchase date,
-//  same clock as inventory.gs). returned = went back to the sender. in_lot,
-//  melted, at_retail, sold, written_off are reserved — nothing sets them yet.
+//  same clock as inventory.gs). returned = went back to the sender. in_lot and
+//  melted are set by lots.gs. at_retail, sold, written_off are reserved —
+//  nothing sets them yet.
 //
 //  item_id is ITM-00001…, except stock that never was a shipment, which keeps
 //  its INV-001 id and has a blank shipment_id.
@@ -22,7 +23,8 @@
 
 var ITEMS_TAB = 'Items';
 var ITEMS_COLS = ['item_id', 'shipment_id', 'created_at', 'description', 'metal', 'karat', 'weight_g',
-  'est_value', 'cost', 'channel', 'status', 'bin', 'lot_id', 'proceeds', 'proceeds_at', 'note'];
+  'est_value', 'cost', 'channel', 'status', 'bin', 'lot_id', 'proceeds', 'proceeds_at', 'note',
+  'historical'];   // TRUE only on lots.gs backfill rows
 var ITM_METALS = ['', 'gold', 'silver', 'platinum', 'plated', 'other'];
 var ITM_CHANNELS = ['gold_scrap', 'scrap', 'retail', 'keep', 'unsorted'];
 var ITM_LIVE = ['inspected', 'on_hold', 'ready'];          // still here, not in a lot or sold
@@ -87,7 +89,8 @@ function itmStatus(item, ship, now) {
 
 // What a shipment's items look like on the shelf, always adding up to the
 // shipment. t = { purchased, paid, appraised, has_appraised, ratio }, where paid
-// and appraised are what's LEFT after partial sales and ratio is that fraction.
+// and appraised are what's LEFT after partial sales (melt rows aside: melted
+// items come off here, as items) and ratio is that fraction. See _invShelfTotals.
 // Returns [] when every item has been returned or moved on.
 function itmShipmentView(ship, items, t) {
   if (!items.length) {
