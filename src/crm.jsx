@@ -5595,8 +5595,8 @@ function InventoryEstimatePanel({totalProfit, totalLost, totalExpected, totalCos
 
   const inv = parseFloat(val) || 0;
   // Realised profit, plus what's still sitting in the bins and what's expected
-  // to land, minus what's been written off.
-  const projected = totalProfit + inv + totalExpected - totalLost;
+  // to land. Losses are already inside realised profit, so they don't come off again.
+  const projected = totalProfit + inv + totalExpected;
 
   const cell = {padding:"10px 14px"};
   const lbl  = {fontSize:10,fontWeight:700,color:G.muted,letterSpacing:"0.08em",textTransform:"uppercase",marginBottom:4};
@@ -5645,7 +5645,7 @@ function InventoryEstimatePanel({totalProfit, totalLost, totalExpected, totalCos
       <div style={{...cell,flex:1,minWidth:170,background:G.dark,borderRadius:8}}>
         <div style={{...lbl,color:G.goldLt}}>Projected position</div>
         <div style={{fontSize:22,fontWeight:700,color:G.cream,fontFamily:"monospace"}}>${projected.toFixed(0)}</div>
-        <div style={{fontSize:10,color:"#9a9188",marginTop:2}}>profit + inventory + expected − lost</div>
+        <div style={{fontSize:10,color:"#9a9188",marginTop:2}}>profit + inventory + expected · losses already in profit</div>
       </div>
     </div>
   </div>;
