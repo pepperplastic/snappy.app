@@ -2530,9 +2530,10 @@ function ShipmentSales({shipment, allShipments}) {
 
 // ══════════════════════════════════════════════════════════
 // ITEMS (Dec 26) — item-level inventory on the shipment card
-//  Backend: apps-script/items.js. Nothing here is typed: amounts move by
-//  buttons, everything else is picked, and defaults come from the inspection
-//  note and the paid amount. A shipment with no items counts as one item.
+//  Backend: apps-script/items.js. Nothing here has to be typed beyond the
+//  payment itself: weights, values and costs are pre-filled from the inspection
+//  note and the paid amount, and can be typed over. A shipment with no items
+//  counts as one item.
 // ══════════════════════════════════════════════════════════
 const ITEM_CHANNELS = [["gold_scrap","Gold scrap"],["scrap","Scrap"],["retail","Retail"],["keep","Keep"],["unsorted","Unsorted"]];
 const itemChannelLabel = c => (ITEM_CHANNELS.find(([v])=>v===c)||[])[1] || "Unsorted";
@@ -2563,19 +2564,24 @@ function defaultChannel(x){
   return x.metal ? "scrap" : "unsorted";
 }
 // Paid, less anything that already left with items in a lot or sold.
-function paidCentsFor(shipment, items){
+function paidCentsFor(shipment, items, amountCents=itemCents(shipment.purchase_price)){
   const gone=(items||[]).filter(x=>!ITEM_LIVE.includes(x.status)&&x.status!=="returned");
-  return Math.max(0, itemCents(shipment.purchase_price)-gone.reduce((t,x)=>t+itemCents(x.cost),0));
+  return Math.max(0, amountCents-gone.reduce((t,x)=>t+itemCents(x.cost),0));
 }
 
-// − / + buttons around an amount held in hundredths.
-function StepAmount({value, onChange, steps, format, children}){
-  const b=(d,label)=><button key={label} onClick={()=>onChange(Math.max(0,value+d))} style={{padding:"3px 7px",fontSize:11,fontWeight:600,border:`1px solid ${G.border}`,borderRadius:5,background:"#fff",color:G.text,cursor:"pointer"}}>{label}</button>;
-  return <span style={{display:"inline-flex",alignItems:"center",gap:4,flexWrap:"wrap"}}>
-    {[...steps].reverse().map(s=>b(-s,"−"+s/100))}
-    <strong style={{minWidth:76,textAlign:"center",fontSize:13,color:G.text}}>{format(value)}</strong>
-    {steps.map(s=>b(s,"+"+s/100))}
-    {children}
+// Plain number box. The value is the typed string; typedCents reads it. No
+// spinner arrows, and scrolling over it never changes the number.
+const typedCents = v => Math.round((Number(v)||0)*100);
+const centsText = c => (c/100).toFixed(2);
+const PLAIN_NUM_CSS = ".plain-num{-moz-appearance:textfield;appearance:textfield}.plain-num::-webkit-inner-spin-button,.plain-num::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}";
+function NumInput({value, onChange, label, prefix, suffix, width=90, autoFocus}){
+  return <span style={{display:"inline-flex",alignItems:"center",gap:4,fontSize:13,color:G.muted}}>
+    {prefix}
+    <input className="plain-num" type="number" inputMode="decimal" min="0" step="0.01" aria-label={label} value={value} autoFocus={autoFocus}
+      onChange={e=>onChange(e.target.value)} onWheel={e=>e.currentTarget.blur()}
+      onKeyDown={e=>{ if(e.key==="ArrowUp"||e.key==="ArrowDown") e.preventDefault(); }}
+      style={{width,boxSizing:"border-box",padding:"5px 8px",fontSize:13,color:G.text,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff"}}/>
+    {suffix}
   </span>;
 }
 const itemSelectStyle = {padding:"5px 8px",fontSize:12,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff"};
@@ -2585,55 +2591,91 @@ function ChannelSelect({value,onChange}){
   </select>;
 }
 
-// Mark Paid confirm (mode "paid") and the later cost editor (mode "adjust").
+// Mark Paid (mode "paid"): step 1 amount + method, step 2 the split of THAT
+// amount. Already paid (mode "adjust"): the stored amount is shown read-only and
+// it opens on step 2, unless no amount was ever stored, which step 1 then asks for.
 function ItemCostsModal({shipment, items, mode, warning, onConfirm, onClose}){
   const live=liveItems(items);
-  const paid=paidCentsFor(shipment, items);
-  const suggested=()=>allocateCents(paid, live.map(x=>x.est_value));
-  const [costs,setCosts]=useState(()=>mode==="paid"?suggested():live.map(x=>itemCents(x.cost)));
+  const stored=itemCents(shipment.purchase_price);
+  const [locked]=useState(mode==="adjust"&&stored>0);
+  const [step,setStep]=useState(locked?2:1);
+  const [amount,setAmount]=useState(stored>0?centsText(stored):"");
+  const [method,setMethod]=useState(String(shipment.payment_method||""));
+  const amountCents=typedCents(amount);
+  const paid=paidCentsFor(shipment, items, amountCents);
+  const suggested=()=>allocateCents(paid, live.map(x=>x.est_value)).map(centsText);
+  const [costs,setCosts]=useState(()=>locked&&live.some(x=>itemCents(x.cost)>0)?live.map(x=>centsText(itemCents(x.cost))):suggested());
+  const [splitFor,setSplitFor]=useState(paid);   // the amount `costs` was split from
   const [channels,setChannels]=useState(()=>live.map(x=>mode==="paid"?defaultChannel(x):(x.channel||"unsorted")));
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState("");
-  const remainder=paid-costs.reduce((a,b)=>a+b,0);
+  const cents=costs.map(typedCents);
+  const remainder=paid-cents.reduce((a,b)=>a+b,0);
+  const ready=amountCents>0&&(!live.length||(remainder===0&&cents.every(c=>c>=0)));
+  const methods=PAYMENT_METHODS.some(m=>m.value===method)?PAYMENT_METHODS:[{value:method,label:method},...PAYMENT_METHODS];
+  const methodLabel=method?methods.find(m=>m.value===method).label:"no method set";
   const setAt=(set,i,v)=>set(p=>p.map((x,j)=>j===i?v:x));
   const mini={background:"none",border:"none",padding:"0 4px",fontSize:11,color:G.blue,cursor:"pointer",textDecoration:"underline"};
+  function toSplit(){
+    if(!(amountCents>0)) return;
+    if(paid!==splitFor){ setCosts(suggested()); setSplitFor(paid); }
+    setError(""); setStep(2);
+  }
   async function confirmCosts(){
-    if(remainder!==0||saving) return;
+    if(!ready||saving) return;
     setSaving(true); setError("");
-    const err=await onConfirm(live.map((x,i)=>({item_id:x.item_id, cost:costs[i]/100, channel:channels[i]})));
+    const err=await onConfirm(live.map((x,i)=>({item_id:x.item_id, cost:cents[i]/100, channel:channels[i]})),
+      locked?null:{purchase_price:String(amountCents/100), payment_method:method});
     if(err){ setError(err); setSaving(false); }
   }
   return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center"}} onClick={e=>e.target===e.currentTarget&&!saving&&onClose()}>
+    <style>{PLAIN_NUM_CSS}</style>
     <div style={{background:"#fff",borderRadius:12,width:"min(640px,95vw)",maxHeight:"90vh",overflow:"auto",padding:24,boxShadow:"0 20px 60px rgba(0,0,0,0.25)"}}>
       <div style={{display:"flex",alignItems:"flex-start",gap:10}}>
         <div style={{flex:1}}>
-          <div style={{fontWeight:700,fontSize:17,color:G.text}}>{mode==="paid"?"Mark paid":"Adjust item costs"} · {itemMoney(paid/100)}</div>
-          <div style={{fontSize:12,color:G.muted,marginTop:3}}>Paid amount split across {live.length} item{live.length!==1?"s":""} by estimated value.</div>
+          <div style={{fontWeight:700,fontSize:17,color:G.text}}>{mode==="paid"?"Mark paid":"Adjust item costs"}</div>
+          {live.length>0&&<div style={{fontSize:12,color:G.muted,marginTop:3}}>{step===1?"Step 1 of 2 · Payment":`Step 2 of 2 · Split across ${live.length} item${live.length!==1?"s":""}`}</div>}
         </div>
         <Btn v="ghost" small disabled={saving} onClick={onClose}>✕</Btn>
       </div>
       {warning&&<div style={{marginTop:12,background:"#FFF4E0",border:`1px solid ${G.orange}44`,borderRadius:8,padding:"8px 12px",fontSize:12,color:G.text}}>⚠ {warning}</div>}
-      <div style={{marginTop:14,display:"flex",flexDirection:"column",gap:10}}>
-        {live.map((x,i)=><div key={x.item_id} style={{border:`1px solid ${G.border}`,borderRadius:8,padding:"10px 12px"}}>
-          <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-            <span style={{flex:1,minWidth:140,fontSize:13,fontWeight:600,color:G.text}}>{x.description}</span>
-            <span style={{fontSize:11,color:G.muted}}>{itemSpec(x)}{itemNum(x.est_value)>0?` · est. ${itemMoney(itemNum(x.est_value))}`:" · no est. value"}</span>
+      {step===1?<>
+        <div style={{display:"flex",gap:16,marginTop:16,flexWrap:"wrap",alignItems:"flex-end"}}>
+          <div style={{display:"flex",flexDirection:"column",gap:4}}>
+            <span style={{color:G.muted,fontSize:11,fontWeight:600,letterSpacing:"0.04em",textTransform:"uppercase"}}>Purchase Price</span>
+            <NumInput label="Purchase Price" prefix="$" width={130} autoFocus value={amount} onChange={setAmount}/>
           </div>
-          <div style={{display:"flex",alignItems:"center",gap:10,marginTop:8,flexWrap:"wrap"}}>
-            <StepAmount value={costs[i]} onChange={v=>setAt(setCosts,i,v)} steps={[100,1000,10000]} format={v=>itemMoney(v/100)}>
-              <button style={mini} onClick={()=>setAt(setCosts,i,0)}>$0</button>
-              {remainder!==0&&costs[i]+remainder>=0&&<button style={mini} onClick={()=>setAt(setCosts,i,costs[i]+remainder)}>{remainder>0?"add":"take off"} remainder</button>}
-            </StepAmount>
-            <div style={{marginLeft:"auto"}}><ChannelSelect value={channels[i]} onChange={v=>setAt(setChannels,i,v)}/></div>
-          </div>
-        </div>)}
-      </div>
-      <div style={{display:"flex",alignItems:"center",gap:10,marginTop:14,fontSize:13}}>
-        <span style={{fontWeight:700,color:remainder===0?G.green:G.red}}>Remainder {itemMoney(remainder/100)}</span>
-        <button style={mini} onClick={()=>setCosts(suggested())}>Reset to split by value</button>
-      </div>
-      {error&&<div style={{color:G.red,fontSize:12,marginTop:8}}>{error}</div>}
-      <div style={{marginTop:14}}><Btn v="green" disabled={saving||remainder!==0} onClick={confirmCosts}>{saving?"Saving…":"Confirm"}</Btn></div>
+          <Sel label="Payment Method" value={method} onChange={e=>setMethod(e.target.value)} options={methods}/>
+        </div>
+        {error&&<div style={{color:G.red,fontSize:12,marginTop:8}}>{error}</div>}
+        <div style={{marginTop:18}}>{live.length
+          ?<Btn v="green" disabled={!(amountCents>0)} onClick={toSplit}>Next: split</Btn>
+          :<Btn v="green" disabled={saving||!ready} onClick={confirmCosts}>{saving?"Saving…":"Confirm"}</Btn>}</div>
+      </>:<>
+        <div style={{marginTop:14,background:"#F0FFF4",border:`1px solid ${G.green}30`,borderRadius:8,padding:"8px 12px",fontSize:13,color:G.text}}>
+          Paid <strong>{itemMoney(amountCents/100)}</strong> · {methodLabel}
+          {!locked&&<button style={mini} disabled={saving} onClick={()=>setStep(1)}>change</button>}
+          {paid!==amountCents&&<div style={{fontSize:11,color:G.muted,marginTop:2}}>{itemMoney(paid/100)} left to split; the rest went with items already in a lot or sold.</div>}
+        </div>
+        <div style={{marginTop:14,display:"flex",flexDirection:"column",gap:10}}>
+          {live.map((x,i)=><div key={x.item_id} style={{border:`1px solid ${G.border}`,borderRadius:8,padding:"10px 12px"}}>
+            <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+              <span style={{flex:1,minWidth:140,fontSize:13,fontWeight:600,color:G.text}}>{x.description}</span>
+              <span style={{fontSize:11,color:G.muted}}>{itemSpec(x)}{itemNum(x.est_value)>0?` · est. ${itemMoney(itemNum(x.est_value))}`:" · no est. value"}</span>
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:10,marginTop:8,flexWrap:"wrap"}}>
+              <NumInput label={`Cost of ${x.description}`} prefix="$" width={110} value={costs[i]} onChange={v=>setAt(setCosts,i,v)}/>
+              <div style={{marginLeft:"auto"}}><ChannelSelect value={channels[i]} onChange={v=>setAt(setChannels,i,v)}/></div>
+            </div>
+          </div>)}
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10,marginTop:14,fontSize:13}}>
+          <span style={{fontWeight:700,color:remainder===0?G.green:G.red}}>Remainder {itemMoney(remainder/100)}</span>
+          <button style={mini} onClick={()=>setCosts(suggested())}>Reset to split by value</button>
+        </div>
+        {error&&<div style={{color:G.red,fontSize:12,marginTop:8}}>{error}</div>}
+        <div style={{marginTop:14}}><Btn v="green" disabled={saving||!ready} onClick={confirmCosts}>{saving?"Saving…":"Confirm"}</Btn></div>
+      </>}
     </div>
   </div>;
 }
@@ -2655,21 +2697,23 @@ function itemNameChoices(shipment, logs){
 
 function ItemEditor({item, choices, onSave, onCancel, busy}){
   const [f,setF]=useState({description:item.description, metal:item.metal||"", karat:String(item.karat||""),
-    weight:itemCents(item.weight_g), est:itemCents(item.est_value), channel:item.channel||"unsorted"});
+    weight:itemNum(item.weight_g)>0?String(itemNum(item.weight_g)):"", est:centsText(itemCents(item.est_value)), channel:item.channel||"unsorted"});
   const set=(k,v)=>setF(p=>({...p,[k]:v}));
   const withCurrent=(list,v)=>list.includes(v)?list:[v,...list];
   const row=(label,el)=><div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
     <span style={{width:62,fontSize:10,fontWeight:700,color:G.muted,textTransform:"uppercase"}}>{label}</span>{el}</div>;
   const pick=(k,list,label)=><select value={f[k]} onChange={e=>set(k,e.target.value)} style={{...itemSelectStyle,maxWidth:"100%"}}>
     {withCurrent(list,f[k]).map(v=><option key={v} value={v}>{label(v)}</option>)}</select>;
+  const weight=Math.max(0,typedCents(f.weight)), est=Math.max(0,typedCents(f.est));
   return <div style={{display:"flex",flexDirection:"column",gap:8,background:"#FBF8F3",borderRadius:8,padding:10,marginTop:6}}>
+    <style>{PLAIN_NUM_CSS}</style>
     {row("Item",pick("description",choices,v=>v))}
     {row("Metal",<>{pick("metal",ITEM_METALS,v=>v||"—")}{pick("karat",ITEM_KARATS,v=>!v?"—":parseFloat(v)<=24?v+"K":v)}</>)}
-    {row("Weight",<StepAmount value={f.weight} onChange={v=>set("weight",v)} steps={[10,100,1000]} format={v=>v?v/100+"g":"—"}/>)}
-    {row("Est. value",<StepAmount value={f.est} onChange={v=>set("est",v)} steps={[100,1000,10000]} format={v=>itemMoney(v/100)}/>)}
+    {row("Weight",<NumInput label="Weight in grams" suffix="g" value={f.weight} onChange={v=>set("weight",v)}/>)}
+    {row("Est. value",<NumInput label="Estimated value" prefix="$" value={f.est} onChange={v=>set("est",v)}/>)}
     {row("Channel",<ChannelSelect value={f.channel} onChange={v=>set("channel",v)}/>)}
     <div style={{display:"flex",gap:8}}>
-      <Btn v="gold" small disabled={busy} onClick={()=>onSave({description:f.description,metal:f.metal,karat:f.karat,weight_g:f.weight?f.weight/100:"",est_value:f.est/100,channel:f.channel})}>{busy?"Saving…":"Save"}</Btn>
+      <Btn v="gold" small disabled={busy} onClick={()=>onSave({description:f.description,metal:f.metal,karat:f.karat,weight_g:weight?weight/100:"",est_value:est/100,channel:f.channel})}>{busy?"Saving…":"Save"}</Btn>
       <Btn v="ghost" small onClick={onCancel}>Cancel</Btn>
     </div>
   </div>;
@@ -2815,23 +2859,29 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
     try{ const {d}=await fetchAppraisal(s, photos, logs); await itemsFromAppraisal(s.shipment_id, d); }
     catch(e){ console.warn("appraise after note:", e); }
   }
-  async function markPaid(){
-    const stamp = new Date().toISOString(), stage="pending_leadsonline";
-    await apiPost({action:"updateShipment",shipment_id:shipment.shipment_id,updates:{stage, paid_at: stamp}});
-    onUpdate({...shipment, stage, paid_at: stamp});
+  // payment = {purchase_price, payment_method} from step 1. Throws unless the
+  // server says it saved, so the item step never runs on an unsaved payment.
+  async function savePayment(payment, marking){
+    const updates = marking ? {...payment, stage:"pending_leadsonline", paid_at:new Date().toISOString()} : payment;
+    const r = await apiPost({action:"updateShipment",shipment_id:shipment.shipment_id,updates});
+    if(!r || r.error || r.success===false) throw new Error((r&&r.error)||"the shipment wasn't updated");
+    onUpdate({...shipment, ...updates});
   }
   // Payment is saved first and on its own; an item problem never undoes it.
-  async function confirmCosts(rows){
+  // items null = backend without Items: the payment is all there is to save.
+  async function confirmCosts(rows, payment){
     const mode=costsModal.mode, id=shipment.shipment_id;
-    if(mode==="paid"){
-      try{ await markPaid(); }
-      catch(e){ return "Not marked paid: "+(e.message||e); }
+    if(payment){
+      try{ await savePayment(payment, mode==="paid"); }
+      catch(e){ return (mode==="paid"?"Not marked paid: ":"Payment not saved: ")+(e.message||e); }
     }
     let err="";
-    try{
-      const r=await apiPost({action:"confirmItems",shipment_id:id,items:rows});
-      if(r&&r.success) putItems(id, r.items); else err=(r&&r.error)||"no response";
-    }catch(e){ err=e.message||String(e); }
+    if(items){
+      try{
+        const r=await apiPost({action:"confirmItems",shipment_id:id,items:rows});
+        if(r&&r.success) putItems(id, r.items); else err=(r&&r.error)||"no response";
+      }catch(e){ err=e.message||String(e); }
+    }
     if(err&&mode==="adjust") return "Not saved: "+err;
     setCostsModal(null);
     if(err) alert("Marked paid. The item costs weren't saved ("+err+"). Use Adjust costs on the Items section to set them.");
@@ -3096,15 +3146,9 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
       }
       // STAMP: Pending Payment → Pending LeadsOnline records when payment was sent.
       if (stage === "pending_leadsonline" && shipment.stage === "pending_payment") {
-        // Dec 26: with items on file, confirm their costs first. None → mark paid
-        // as before and let the server file the shipment as one item.
-        const id = shipment.shipment_id;
-        const list = items || await loadItems(id);
-        if (liveItems(list).length) { setCostsModal({mode:"paid", warning:""}); return; }
-        await markPaid();
-        if (list && !list.length) {
-          apiPost({action:"confirmItems",shipment_id:id}).then(r=>{ if(r&&r.success) putItems(id, r.items); }).catch(()=>{});
-        }
+        // Dec 29: amount + method first, then (with items on file) the split.
+        if (!items) await loadItems(shipment.shipment_id);
+        setCostsModal({mode:"paid", warning:""});
         return;
       }
       // AUG 17: last line of defence. If anything ever reaches here with
@@ -3481,8 +3525,8 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
         onSkip={()=>setShowAppraisedPrompt(false)}
       />
     )}
-    {costsModal && items && (
-      <ItemCostsModal key={costsModal.mode+liveItems(items).map(x=>x.item_id).join()} shipment={shipment} items={items} mode={costsModal.mode} warning={costsModal.warning}
+    {costsModal && (
+      <ItemCostsModal key={costsModal.mode+liveItems(items).map(x=>x.item_id).join()} shipment={shipment} items={items||[]} mode={costsModal.mode} warning={costsModal.warning}
         onConfirm={confirmCosts} onClose={()=>setCostsModal(null)}/>
     )}
     {showOfferPrompt && (
