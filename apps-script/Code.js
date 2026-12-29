@@ -7121,7 +7121,7 @@ function _salesStateIndex(sales, shipById, excludeSaleId) {
       var share = shares[id];
       x.sales.push({ sale_id: sale.sale_id, sale_type: sale.sale_type || 'sale', amount: amt, cost_basis: legacy ? '' : cb,
                      closes_shipment: legacy || _saleTrue(sale.closes_shipment), item_note: sale.item_note || '',
-                     sale_date: sale.sale_date || '', buyer_name: sale.buyer_name || '', bundle_size: ids.length });
+                     sale_date: sale.sale_date || '', buyer_name: sale.buyer_name || '', bundle_size: ids.length, share: share });
       x.sold_amount += amt * share;
       x.cost_consumed += legacy ? x.paid : cb * share;
       if ((sale.sale_type === 'melt' || _saleIsItemWriteOff(sale)) && !legacy) x.melt_cost += cb * share;
@@ -7242,6 +7242,7 @@ function _appendSaleRow(data) {
       return data[col] !== undefined ? data[col] : '';
     });
     sheet.appendRow(row);
+    _roiCacheBust();   // ROI's realized columns read these rows
     return { success: true, sale_id: saleId };
   } catch (err) {
     return { success: false, error: err.toString() };
@@ -7279,6 +7280,7 @@ function updateSale(saleId, updates) {
             sheet.getRange(r + 1, col + 1).setValue(val);
           }
         });
+        _roiCacheBust();
         return { success: true };
       }
     }
@@ -7297,6 +7299,7 @@ function deleteSale(saleId) {
     for (var r = 1; r < data.length; r++) {
       if (data[r][idIdx] === saleId) {
         sheet.deleteRow(r + 1);
+        _roiCacheBust();
         return { success: true };
       }
     }

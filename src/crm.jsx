@@ -6768,12 +6768,19 @@ function RoiTab({shipments}) {
 
   // ── derived ──
   const V = view;
+  // Realized columns: Sales rows credited to the source of their shipment. The
+  // server sends gross, the part eBay takes a fee on, and cost; an Apps Script
+  // version from before them sends none, and the columns stay hidden.
+  const RZ_KEYS = ["rz_gross","rz_ebay","rz_imputed","rz_cost"];
+  const hasRealized = !!(data && data.realized);
+  const realizedPnl = m => m.rz_gross - m.rz_ebay*(EBAY_FEE_PCT/100) - m.rz_cost;
   // First-time vs repeat: server sends totals plus the repeat share (rep_*);
   // first-time = total − repeat. Registrations and spend are never split.
   const slice = (m)=>{
     if(!m) return m;
-    if(custType==="repeat") return {...m, fulfilled:m.rep_fulfilled||0, arrived:m.rep_arrived||0, purchased:m.rep_purchased||0, paid:m.rep_paid||0, appraised:m.rep_appraised||0, margin:m.rep_margin||0, missingAppr:m.rep_missingAppr||0};
-    if(custType==="first")  return {...m, fulfilled:(m.fulfilled||0)-(m.rep_fulfilled||0), arrived:m.arrived-(m.rep_arrived||0), purchased:m.purchased-(m.rep_purchased||0), paid:m.paid-(m.rep_paid||0), appraised:m.appraised-(m.rep_appraised||0), margin:m.margin-(m.rep_margin||0), missingAppr:m.missingAppr-(m.rep_missingAppr||0)};
+    const rzPart = f => hasRealized ? Object.fromEntries(RZ_KEYS.map(k=>[k,f(k)])) : {};
+    if(custType==="repeat") return {...m, ...rzPart(k=>m["rep_"+k]), fulfilled:m.rep_fulfilled||0, arrived:m.rep_arrived||0, purchased:m.rep_purchased||0, paid:m.rep_paid||0, appraised:m.rep_appraised||0, margin:m.rep_margin||0, missingAppr:m.rep_missingAppr||0};
+    if(custType==="first")  return {...m, ...rzPart(k=>m[k]-m["rep_"+k]), fulfilled:(m.fulfilled||0)-(m.rep_fulfilled||0), arrived:m.arrived-(m.rep_arrived||0), purchased:m.purchased-(m.rep_purchased||0), paid:m.paid-(m.rep_paid||0), appraised:m.appraised-(m.rep_appraised||0), margin:m.margin-(m.rep_margin||0), missingAppr:m.missingAppr-(m.rep_missingAppr||0)};
     return m;
   };
   // ── Count drill-down. Every number sends the tab's own params (window,
@@ -6819,6 +6826,20 @@ function RoiTab({shipments}) {
   });
   const pct = v => v==null ? "—" : Math.round(v)+"%";
   const cost = v => v==null ? "—" : money(v);
+  const tipImputed = m => m.rz_imputed>0 ? `\nincl. ${money(m.rz_imputed)} imputed (gifts)` : "";
+  // The four realized cells of a channel, ad set or Total row.
+  const realizedCells = m => {
+    if(!hasRealized) return null;
+    const any = m.rz_gross||m.rz_cost, fees = m.rz_ebay*(EBAY_FEE_PCT/100), ship = roiShipping(m.arrived,m.purchased);
+    const pnl = realizedPnl(m), net = pnl-ship-(m.spend||0), showNet = any||ship||m.spend;
+    const dash = <span style={{color:G.muted}}>—</span>, tone = v=>({...td,fontWeight:600,color:v>=0?G.green:G.red});
+    return <>
+      <td style={td} title={"Sales tab rows (sale, melt, discretionary) from these shipments, before fees."+tipImputed(m)}>{any?money(m.rz_gross):dash}</td>
+      <td style={any?tone(pnl):td} title={`${itemMoney(m.rz_gross)} gross − ${itemMoney(fees)} eBay fees − ${itemMoney(m.rz_cost)} cost of what was sold or lost.${m.paid>0?` ${pct(m.rz_cost/m.paid*100)} sold through, by cost.`:""}`}>{any?money(pnl):dash}</td>
+      <td style={showNet?tone(net):td} title={`${itemMoney(pnl)} realized P&L − ${itemMoney(ship)} shipping − ${itemMoney(m.spend||0)} ad spend. Unsold stock is not in it.`}>{showNet?money(net):dash}</td>
+      <td style={td} title="Realized net ÷ ad spend">{pct(m.spend?net/m.spend*100:null)}</td>
+    </>;
+  };
   // Tooltip fragments. Kept beside the arithmetic they describe so a change to
   // one is visible next to the other.
   const tipOutlier = excludeOn
@@ -7011,7 +7032,9 @@ function RoiTab({shipments}) {
             <th style={{...th,textAlign:"left"}}>Channel</th>
             <th style={th}>Spend</th><th style={th}>Regs</th><th style={th}>Fulfilled</th><th style={th}>Arrived</th><th style={th}>Ship %</th>
             <th style={th}>Bought</th><th style={th}>Buy %</th><th style={th}>Paid</th><th style={th}>Margin</th>
-            <th style={th}>Shipping</th><th style={th}>Net</th><th style={th}>$/reg</th><th style={th}>$/arrival</th><th style={th}>$/purchase</th>
+            <th style={th}>Shipping</th><th style={th}>Net</th>
+            {hasRealized&&<><th style={th}>Realized gross</th><th style={th}>Realized P&amp;L</th><th style={th}>Realized net</th><th style={th}>Realized ROI %</th></>}
+            <th style={th}>$/reg</th><th style={th}>$/arrival</th><th style={th}>$/purchase</th>
           </tr></thead>
           <tbody>
             {visibleChannels.map(c=>{
@@ -7029,6 +7052,7 @@ function RoiTab({shipments}) {
                 <td style={td}>{money(m.paid)}</td><td style={td}>{money(m.margin)}</td>
                 <td style={td}>{p.shipping?money(p.shipping):<span style={{color:G.muted}}>—</span>}</td>
                 <td style={{...td,fontWeight:600,color:(m.spend||p.shipping)?(p.net>=0?G.green:G.red):G.muted}}>{(m.spend||p.shipping)?money(p.net):"—"}</td>
+                {realizedCells(m)}
                 <td style={td}>{cost(p.costReg)}</td><td style={td}>{cost(p.costArrival)}</td><td style={td}>{cost(p.costPurchase)}</td>
               </tr>;
               return [
@@ -7050,8 +7074,22 @@ function RoiTab({shipments}) {
               <td style={td}>{pct(p.buyPct)}</td><td style={td}>{money(tot.paid)}</td><td style={td}>{money(tot.margin)}</td>
               <td style={td}>{money(p.shipping)}</td>
               <td style={{...td,color:p.net>=0?G.green:G.red}}>{money(p.net)}</td>
+              {realizedCells(tot)}
               <td style={td}>{cost(p.costReg)}</td><td style={td}>{cost(p.costArrival)}</td><td style={td}>{cost(p.costPurchase)}</td>
             </tr>;})()}
+            {/* Has no registration date, so it only belongs beside the whole history. */}
+            {hasRealized && preset==="all" && !channel && custType==="all" && (()=>{
+              const u=data.realized.untied, x=data.realized.excluded, pnl=realizedPnl(u);
+              const left = [V!=="all"&&"registrations too recent for Mature", (x.rz_gross||x.rz_cost)&&`${itemMoney(x.rz_gross)} gross from outlier shipments`].filter(Boolean);
+              const tip = `Sales rows with no shipment, manual items, and shipments whose customer has no registration on file. Sales with no recorded cost use the Sales tab's assumed margin.${tipImputed(u)}\n`
+                + `Total + this line = ${itemMoney(tot.rz_gross+u.rz_gross)} gross, ${itemMoney(realizedPnl(tot)+pnl)} P&L. `
+                + (left.length ? `The Sales tab also has ${left.join(" and ")}.` : "That is the Sales tab's gross and profit.");
+              return <tr title={tip} style={{color:G.muted}}>
+                <td style={{...td,textAlign:"left"}}>Not tied to a source</td><td style={td} colSpan={11}/>
+                <td style={td}>{money(u.rz_gross)}</td><td style={{...td,fontWeight:600,color:pnl>=0?G.green:G.red}}>{money(pnl)}</td>
+                <td style={td}>—</td><td style={td}>—</td><td style={td} colSpan={3}/>
+              </tr>;
+            })()}
           </tbody>
         </table>
       </div>
@@ -7061,6 +7099,7 @@ function RoiTab({shipments}) {
         <div>Direct / unknown is the untagged share; on past reads it's been ~22% of arrivals and mostly paid traffic that lost its click id. Every paid channel's real cost per arrival is a little lower than shown.</div>
         <div>Margin uses appraised value, which is blank on some purchases — those show up in the "missing appraisal" count and drag Net down until they're graded.</div>
         <div><b>Shipping</b> is an assumption, not a ledger: ${ROI_SHIP_IN} per arrived package (inbound label) plus ${ROI_SHIP_RET} per return (arrived but not bought). Net subtracts spend and shipping; ROI % is net ÷ marketing spend only.</div>
+        {hasRealized&&<div><b>Realized</b> columns are Sales tab rows credited to the source that brought the customer in, by registration date, not sale date. P&amp;L = gross − eBay fees − cost of what was sold or lost. Realized net also takes off Shipping and Spend. Stock not sold yet is left out, so recent windows read low.</div>}
         <div><b>Fulfilled</b> = a prepaid label went out. Ship % is arrived ÷ fulfilled — the real ship rate — not arrived ÷ registrations.</div>
         {custType==="repeat" && data.repeat_sources && data.repeat_sources.length>0 && <div style={{margin:"10px 0 6px"}}>
           <div style={{fontSize:12,fontWeight:700,color:G.text,marginBottom:6}}>What brought repeaters back <span style={{fontWeight:400,color:G.muted}}>— the registration touch nearest each repeat label · {data.repeat_registrations} re-registrations all-time</span></div>

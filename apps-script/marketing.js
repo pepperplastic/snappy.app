@@ -340,7 +340,8 @@ function _mkClassify(a) {
 
 function _mkEmptyMetrics() {
   return { spend: 0, regs: 0, fulfilled: 0, arrived: 0, purchased: 0, returned: 0, paid: 0, appraised: 0, margin: 0, missingAppr: 0,
-           rep_fulfilled: 0, rep_arrived: 0, rep_purchased: 0, rep_paid: 0, rep_appraised: 0, rep_margin: 0, rep_missingAppr: 0, inferred: 0 };
+           rep_fulfilled: 0, rep_arrived: 0, rep_purchased: 0, rep_paid: 0, rep_appraised: 0, rep_margin: 0, rep_missingAppr: 0, inferred: 0,
+           rz_gross: 0, rz_ebay: 0, rz_imputed: 0, rz_cost: 0, rep_rz_gross: 0, rep_rz_ebay: 0, rep_rz_imputed: 0, rep_rz_cost: 0 };
 }
 function _mkAdd(t, m) { Object.keys(m).forEach(function (k) { t[k] += m[k]; }); }
 
@@ -525,6 +526,51 @@ function _roiIsTestEmail(em) {
   return false;
 }
 
+// ── Realized, per shipment ────────────────────────────────────────────
+// What each shipment's Sales rows brought in and used up, under the Sales tab's
+// own rules (summarizeSale in crm.jsx), so every shipment plus `loose` adds up
+// to that tab's gross and profit. A row naming several shipments is split the way
+// _salesStateIndex splits its cost. Expected rows are not realized. The eBay fee
+// is not taken here: rz_ebay is the gross it applies to, and the CRM has the rate.
+var ROI_UNLINKED_MARGIN = 30;   // % assumed on a sale with no shipment or cost; UNLINKED_DEFAULT_MARGIN in crm.jsx
+var ROI_RZ = ['rz_gross', 'rz_ebay', 'rz_imputed', 'rz_cost'];
+function _roiRzEmpty() { return { rz_gross: 0, rz_ebay: 0, rz_imputed: 0, rz_cost: 0 }; }
+function _roiRzAdd(t, x, prefix) { ROI_RZ.forEach(function (k) { t[(prefix || '') + k] += x[k]; }); }
+
+function _roiRealized(sales, shipById) {
+  var idx = _salesStateIndex(sales, shipById), seen = {}, out = { ships: {}, loose: _roiRzEmpty() };
+  sales.forEach(function (sale) {
+    var ids = _saleIds(sale);
+    // _salesStateIndex lists a shipment's rows in this same order.
+    var shares = ids.map(function (id) { seen[id] = seen[id] || 0; return idx[id].sales[seen[id]++].share; });
+    var type = String(sale.sale_type || '').toLowerCase().trim();
+    if (type === 'expected') return;
+    var amt = type === 'loss' ? 0 : (parseFloat(sale.amount) || 0), cb = _saleNum(sale.cost_basis);
+    var isSale = ['loss', 'discretionary', 'melt'].indexOf(type) === -1;
+    var writeOff = _saleIsItemWriteOff(sale), fromItem = type === 'melt' || writeOff;
+    var ebay = isSale && /ebay/i.test(String(sale.buyer_name || '')) ? amt : 0;
+    var imputed = writeOff && type === 'discretionary' && /imputed/.test(String(sale.item_note || '')) ? amt : 0;
+    if (!ids.some(function (id) { return shipById[id]; })) {
+      var manual = parseFloat(sale.manual_cost), cost = 0;
+      if (fromItem && cb !== null) cost = cb;
+      else if (manual > 0) cost = manual;
+      else if (!ids.length && amt > 0 && !fromItem) {
+        var pct = parseFloat(sale.margin_assumption);
+        cost = amt * (1 - (pct >= 0 && pct < 100 ? pct : ROI_UNLINKED_MARGIN) / 100);
+      }
+      _roiRzAdd(out.loose, { rz_gross: amt, rz_ebay: ebay, rz_imputed: imputed, rz_cost: cost });
+      return;
+    }
+    ids.forEach(function (id, i) {
+      _roiRzAdd(out.ships[id] = out.ships[id] || _roiRzEmpty(), {
+        rz_gross: amt * shares[i], rz_ebay: ebay * shares[i], rz_imputed: imputed * shares[i],
+        rz_cost: cb === null ? (parseFloat((shipById[id] || {}).purchase_price) || 0) : cb * shares[i],
+      });
+    });
+  });
+  return out;
+}
+
 function getMarketingRoi(parsed) {
   parsed = parsed || {};
   var to   = parsed.to   || _mkDateStr(new Date());
@@ -535,7 +581,7 @@ function getMarketingRoi(parsed) {
   var excludeOver = parseFloat(parsed.exclude_over) || 0;
   var cache = CacheService.getScriptCache();
   var ver = cache.get('ROI_VER') || '0';
-  var cacheKey = 'ROI|' + ver + '|' + from + '|' + to + '|' + matureDays + '|' + excludeOver;
+  var cacheKey = 'ROI2|' + ver + '|' + from + '|' + to + '|' + matureDays + '|' + excludeOver;
   if (!parsed.nocache) {
     var hit = cache.get(cacheKey);
     if (hit) { var o = JSON.parse(hit); o.cached = true; return o; }
@@ -573,6 +619,29 @@ function getMarketingRoi(parsed) {
       var st = String(s.stage || '').toLowerCase();
       if (ARRIVED.indexOf(st) !== -1 || String(s.received_at || '').trim()) seenArrived = true;
     });
+  });
+
+  // Realized: Sales rows by shipment. Each shipment belongs to one registration,
+  // found over every one since launch, not just this window, so "not tied to a
+  // source" means exactly that and never "registered outside the window".
+  var shipById = {}, owner = {};
+  ships.forEach(function (s) { if (s.shipment_id) shipById[s.shipment_id] = s; });
+  var rz = _roiRealized(getSales(), shipById);
+  var ownFrom = new Date((from < '2026-01-01' ? from : '2026-01-01') + 'T00:00:00');
+  function follows(s, reg) {   // registration creates the shipment; allow a day of slack
+    var c = s.created_at ? new Date(s.created_at) : null;
+    return !!c && !isNaN(c.getTime()) && c.getTime() >= reg.getTime() - 86400000;
+  }
+  Object.keys(regByEmail).forEach(function (em) {
+    if (regByEmail[em] < ownFrom || _roiIsTestEmail(em)) return;
+    (shipsByCust[custIdByEmail[em]] || []).forEach(function (s) { if (!owner[s.shipment_id] && follows(s, regByEmail[em])) owner[s.shipment_id] = em; });
+  });
+  var untied = _roiRzEmpty(), rzExcluded = _roiRzEmpty();
+  _roiRzAdd(untied, rz.loose);
+  function isOutlier(s) { return excludeOver > 0 && (parseFloat(s.purchase_price) || 0) > excludeOver; }
+  Object.keys(rz.ships).forEach(function (id) {
+    if (isOutlier(shipById[id] || {})) _roiRzAdd(rzExcluded, rz.ships[id]);
+    else if (!owner[id]) _roiRzAdd(untied, rz.ships[id]);
   });
 
   // Registration touches per email, for "what brought the repeater back"
@@ -617,10 +686,9 @@ function getMarketingRoi(parsed) {
     var m = _mkEmptyMetrics(); m.regs = 1;
     var cid = custIdByEmail[em];
     var mine = cid ? (shipsByCust[cid] || []) : [];
-    var since = reg.getTime() - 86400000;   // registration creates the shipment; allow a day of slack
     mine.forEach(function (s) {
-      var c = s.created_at ? new Date(s.created_at) : null;
-      if (!c || isNaN(c.getTime()) || c.getTime() < since) return;
+      if (!follows(s, reg)) return;
+      var c = new Date(s.created_at);
       var st = String(s.stage || '').toLowerCase();
       var arrived = ARRIVED.indexOf(st) !== -1 || !!String(s.received_at || '').trim();
       var rep = !!s._repeat;
@@ -634,6 +702,8 @@ function getMarketingRoi(parsed) {
       }
       if (arrived) { m.arrived++; if (rep) m.rep_arrived++; if (rs) rs.arrived++; }
       if (st === 'returned') m.returned++;
+      var sold = owner[s.shipment_id] === em && !isOutlier(s) ? rz.ships[s.shipment_id] : null;
+      if (sold) { _roiRzAdd(m, sold); if (rep) _roiRzAdd(m, sold, 'rep_'); }
       if (PURCHASED.indexOf(st) !== -1) {
         m.purchased++; if (rep) m.rep_purchased++;
         var paid = parseFloat(s.purchase_price) || 0, appr = parseFloat(s.appraised_value) || 0;
@@ -722,7 +792,7 @@ function getMarketingRoi(parsed) {
   var out = {
     success: true, from: from, to: to, mature_days: matureDays, exclude_over: excludeOver, generated_at: now.toISOString(),
     inventory_value: invValue, inventory_count: invCount, in_lots_cost: inLots.cost, in_lots_count: inLots.count,
-    excluded: excluded, index_source: idx.source,
+    excluded: excluded, realized: { untied: untied, excluded: rzExcluded }, index_source: idx.source,
     excluded_tests: { count: testsExcluded.length, emails: testsExcluded.sort() },
     repeat_sources: Object.keys(repeatSources).map(function (k) { return repeatSources[k]; }).sort(function (a, b) { return b.fulfilled - a.fulfilled; }),
     repeat_registrations: repeatRegs,
