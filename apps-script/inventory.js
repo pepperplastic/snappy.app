@@ -91,8 +91,9 @@ function _invBinSort(a, b) {
 }
 
 // What itmShipmentView divides up: the shipment's paid and appraised less its
-// ordinary partial sales. Melt rows are NOT taken off here, because the melted
-// items themselves come off in the view; doing both would count them twice.
+// ordinary partial sales. Melt and item write-off rows are NOT taken off here,
+// because those items themselves come off in the view; doing both would count
+// them twice.
 function _invShelfTotals(s, ss8, now) {
   var purchased = itmHold(s, now).purchased;
   var fullPaid = purchased ? (parseFloat(s.purchase_price) || 0) : 0;
@@ -269,6 +270,7 @@ function getInventoryByBin() {
     success: true, generated_at: now.toISOString(), hold_days: INV_HOLD_DAYS,
     bin_column: binCol, bin_count: count, all_bins: universe,
     bins: out, summary: summary,
+    write_off: true,   // this version has writeOffItem
   };
 }
 

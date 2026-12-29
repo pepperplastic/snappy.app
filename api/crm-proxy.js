@@ -78,7 +78,7 @@ const WRITE_ACTIONS = new Set([
   'getCommsDashboard', 'addDoNotContact', 'getLabelUrl', 'getRules', 'explainRegistration',
   'getInventoryByBin', 'setListing', 'setInventoryPlan',
   'addInventoryItem', 'updateInventoryItem',
-  'upsertItems', 'addItem', 'updateItem', 'deleteItem', 'returnItem', 'confirmItems',
+  'upsertItems', 'addItem', 'updateItem', 'deleteItem', 'returnItem', 'confirmItems', 'writeOffItem',
   'addToLot', 'markLotShipped', 'settleLot',
   'getLeadPhotos',
 ]);

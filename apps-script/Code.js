@@ -353,7 +353,7 @@ function doPost(e) {
       'getMarketingRoiRecords',
       'getInventoryByBin','setListing','setInventoryPlan',
       'addInventoryItem','updateInventoryItem',
-      'upsertItems','addItem','updateItem','deleteItem','returnItem','confirmItems',
+      'upsertItems','addItem','updateItem','deleteItem','returnItem','confirmItems','writeOffItem',
       'addToLot','markLotShipped','settleLot',
       'getLeadPhotos',
     ];
@@ -400,6 +400,7 @@ function doPost(e) {
     if (action === 'deleteItem')    return jsonResponse(handleDeleteItem(parsed));
     if (action === 'returnItem')    return jsonResponse(handleReturnItem(parsed));
     if (action === 'confirmItems')  return jsonResponse(handleConfirmItems(parsed));
+    if (action === 'writeOffItem')  return jsonResponse(handleWriteOffItem(parsed));
     // ── Refiner lots (lots.gs) ──
     if (action === 'addToLot')       return jsonResponse(handleAddToLot(parsed));
     if (action === 'markLotShipped') return jsonResponse(handleMarkLotShipped(parsed));
@@ -7077,10 +7078,16 @@ function _saleIds(sale) {
 function _saleNum(v) { var n = parseFloat(String(v === undefined || v === null ? '' : v).replace(/[^0-9.\-]/g, '')); return isNaN(n) ? null : n; }
 function _saleTrue(v) { return v === true || /^(true|yes|1)$/i.test(String(v || '').trim()); }
 function _r2(n) { return Math.round(n * 100) / 100; }
+// A row writeOffItem wrote: its notes start with the item's id. A loss or
+// discretionary row typed in on the Sales tab doesn't.
+function _saleIsItemWriteOff(sale) {
+  return (sale.sale_type === 'loss' || sale.sale_type === 'discretionary') && /^ITM-\d+ /.test(String(sale.notes || ''));
+}
 
 // shipment_id → { sales:[...], sold_amount, cost_consumed, closed, remaining_cost, remaining_appraised, paid, appraised }
-// shelf_cost / shelf_appraised: the same "remaining" ignoring melt rows, for
-// getInventoryByBin, which takes melted pieces off item by item (lots.gs).
+// shelf_cost / shelf_appraised: the same "remaining" ignoring melt and item
+// write-off rows, for getInventoryByBin, which takes those pieces off item by
+// item (lots.gs, items.gs writeOffItem). melt_cost is the cost of both.
 // `sales` / `shipById` preloaded; `excludeSaleId` leaves one row out (editing it).
 function _salesStateIndex(sales, shipById, excludeSaleId) {
   var out = {};
@@ -7116,7 +7123,7 @@ function _salesStateIndex(sales, shipById, excludeSaleId) {
                      sale_date: sale.sale_date || '', buyer_name: sale.buyer_name || '', bundle_size: ids.length });
       x.sold_amount += amt * share;
       x.cost_consumed += legacy ? x.paid : cb * share;
-      if (sale.sale_type === 'melt' && !legacy) x.melt_cost += cb * share;
+      if ((sale.sale_type === 'melt' || _saleIsItemWriteOff(sale)) && !legacy) x.melt_cost += cb * share;
       if (legacy || _saleTrue(sale.closes_shipment)) x.closed = true;
     });
   });

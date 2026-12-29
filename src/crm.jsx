@@ -2541,7 +2541,7 @@ const ITEM_METALS = ["","gold","silver","platinum","plated","other"];
 const ITEM_KARATS = ["","10","14","18","22","24","925","950"];
 const ITEM_LIVE = ["inspected","on_hold","ready"];
 const ITEM_STAGES = ["received","inspected","pending_response","pending_payment","pending_leadsonline","complete","returned"];
-const ITEM_STATUS_COLOR = {inspected:G.muted, on_hold:G.orange, ready:G.green, returned:G.red};
+const ITEM_STATUS_COLOR = {inspected:G.muted, on_hold:G.orange, ready:G.green, returned:G.red, written_off:G.muted};
 const itemNum = v => { const n=parseFloat(String(v??"").replace(/[^0-9.-]/g,"")); return isNaN(n)?0:n; };
 const itemMoney = n => (n<0?"-$":"$")+Math.abs(n).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
 const itemCents = v => Math.round(itemNum(v)*100);
@@ -2655,7 +2655,7 @@ function ItemCostsModal({shipment, items, mode, warning, onConfirm, onClose}){
         <div style={{marginTop:14,background:"#F0FFF4",border:`1px solid ${G.green}30`,borderRadius:8,padding:"8px 12px",fontSize:13,color:G.text}}>
           Paid <strong>{itemMoney(amountCents/100)}</strong> · {methodLabel}
           {!locked&&<button style={mini} disabled={saving} onClick={()=>setStep(1)}>change</button>}
-          {paid!==amountCents&&<div style={{fontSize:11,color:G.muted,marginTop:2}}>{itemMoney(paid/100)} left to split; the rest went with items already in a lot or sold.</div>}
+          {paid!==amountCents&&<div style={{fontSize:11,color:G.muted,marginTop:2}}>{itemMoney(paid/100)} left to split; the rest went with items already in a lot, sold or written off.</div>}
         </div>
         <div style={{marginTop:14,display:"flex",flexDirection:"column",gap:10}}>
           {live.map((x,i)=><div key={x.item_id} style={{border:`1px solid ${G.border}`,borderRadius:8,padding:"10px 12px"}}>
@@ -2682,6 +2682,52 @@ function ItemCostsModal({shipment, items, mode, warning, onConfirm, onClose}){
 function itemSpec(x){
   const k=String(x.karat||""), karat=k&&(parseFloat(k)<=24?k+"K":k);
   return [itemNum(x.weight_g)>0?itemNum(x.weight_g)+"g":"", karat, x.metal].filter(Boolean).join(" ") || "no weight";
+}
+
+// ── Gift / write off ── one dialog for the shipment card and the Inventory tab.
+const WRITE_OFF_REASONS = [["gift","Gift"],["loss","Loss"],["returned to customer","Returned to customer"],["other","Other"]];
+// Sales rows the action writes: their notes start with the item id. Same test as
+// _saleIsItemWriteOff in Code.gs.
+const isItemWriteOff = sale => ["loss","discretionary"].includes(String(sale.sale_type||"")) && /^ITM-\d+ /.test(String(sale.notes||""));
+// FL 538: 30 days from the purchase date, as itmHold in items.gs. null = cleared.
+function holdUntil(clearsIso){
+  const t=clearsIso?new Date(clearsIso):null;
+  if(!t||isNaN(t.getTime())) return "unknown (no purchase date on file)";
+  return t>new Date() ? t.toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"}) : null;
+}
+function shipmentHoldUntil(s){
+  const d=new Date(s.purchased_at||s.paid_at||"");
+  return holdUntil(isNaN(d.getTime())?"":new Date(d.getTime()+30*86400000).toISOString());
+}
+// onConfirm({reason, note}) returns an error message, or "" when saved.
+function WriteOffModal({name, cost, hold, linked, onConfirm, onClose}){
+  const [reason,setReason]=useState("gift");
+  const [note,setNote]=useState("");
+  const [saving,setSaving]=useState(false);
+  const [error,setError]=useState("");
+  async function save(){
+    if(saving) return;
+    setSaving(true); setError("");
+    const err=await onConfirm({reason, note:note.trim()});
+    if(err){ setError(err); setSaving(false); }
+  }
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center"}} onClick={e=>{ e.stopPropagation(); if(e.target===e.currentTarget&&!saving) onClose(); }}>
+    <div style={{background:"#fff",borderRadius:12,width:"min(440px,95vw)",padding:24,boxShadow:"0 20px 60px rgba(0,0,0,0.25)",display:"flex",flexDirection:"column",gap:14}}>
+      <div>
+        <div style={{fontWeight:700,fontSize:17,color:G.text}}>Gift / write off</div>
+        <div style={{fontSize:12,color:G.muted,marginTop:3}}>{name} · cost {itemMoney(itemNum(cost))}</div>
+      </div>
+      {hold&&<div style={{background:"#FFF4E0",border:`1px solid ${G.orange}44`,borderRadius:8,padding:"8px 12px",fontSize:12,color:G.text}}>⚠ Chapter 538 hold until {hold}</div>}
+      <Sel label="Reason" value={reason} onChange={e=>setReason(e.target.value)} options={WRITE_OFF_REASONS.map(([value,label])=>({value,label}))}/>
+      <Inp label="Recipient / note (optional)" value={note} onChange={e=>setNote(e.target.value)}/>
+      <div style={{fontSize:12,color:G.muted}}>{linked?`Leaves inventory and adds a $0 ${reason==="gift"?"discretionary":"loss"} row to Sales.`:"Leaves inventory. Manual item, so no Sales row."} There is no undo.</div>
+      {error&&<div style={{color:G.red,fontSize:12}}>{error}</div>}
+      <div style={{display:"flex",gap:8}}>
+        <Btn v="danger" disabled={saving} onClick={save}>{saving?"Saving…":"Confirm"}</Btn>
+        <Btn v="ghost" disabled={saving} onClick={onClose}>Cancel</Btn>
+      </div>
+    </div>
+  </div>;
 }
 
 // Descriptions to pick from: what the customer listed and what the note says.
@@ -2719,7 +2765,7 @@ function ItemEditor({item, choices, onSave, onCancel, busy}){
   </div>;
 }
 
-function ItemsPanel({shipment, items, logs, onAction, onAdjust}){
+function ItemsPanel({shipment, items, logs, onAction, onAdjust, onWriteOff}){
   const [editId,setEditId]=useState(null);
   const [busy,setBusy]=useState(false);
   const live=liveItems(items);
@@ -2756,11 +2802,12 @@ function ItemsPanel({shipment, items, logs, onAction, onAdjust}){
             <span style={{fontSize:10,fontWeight:700,color:col,background:col+"14",borderRadius:4,padding:"1px 6px",textTransform:"uppercase"}}>{String(x.status).replace(/_/g," ")}</span>
             {isLive&&<button disabled={busy} title="Edit item" style={small} onClick={()=>setEditId(editId===x.item_id?null:x.item_id)}>✎</button>}
             {(x.status==="inspected"||x.status==="on_hold")&&<button disabled={busy} style={small} onClick={()=>sendBack(x)}>Return to sender</button>}
+            {onWriteOff&&paid&&isLive&&<button disabled={busy} style={small} onClick={()=>onWriteOff(x)}>Gift / write off</button>}
             {x.status==="inspected"&&<button disabled={busy} title="Delete item" style={small} onClick={()=>{ if(confirm(`Delete "${x.description}"?`)) run({action:"deleteItem",item_id:x.item_id}); }}>🗑️</button>}
           </div>
           <div style={{color:G.muted,marginTop:2}}>
             {itemSpec(x)} · est. {itemMoney(itemNum(x.est_value))}{String(x.cost)!==""?` · cost ${itemMoney(itemNum(x.cost))}`:""} · {itemChannelLabel(x.channel)}
-            {x.lot_id?` · ${x.lot_id}`:""}{x.status==="melted"?` · proceeds ${itemMoney(itemNum(x.proceeds))}`:""}
+            {x.lot_id?` · ${x.lot_id}`:""}{x.status==="melted"?` · proceeds ${itemMoney(itemNum(x.proceeds))}`:""}{x.status==="written_off"&&x.note?` · ${x.note}`:""}
           </div>
           {editId===x.item_id&&isLive&&<ItemEditor item={x} choices={choices} busy={busy} onCancel={()=>setEditId(null)}
             onSave={async updates=>{ if(await run({action:"updateItem",item_id:x.item_id,updates})) setEditId(null); }}/>}
@@ -2819,6 +2866,8 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
   // action is ever POSTed until a read has succeeded: an Apps Script version
   // without these actions would file them as website leads.
   const [itemState, setItemState] = useState({id:"", items:null});
+  const [canWriteOff, setCanWriteOff] = useState(false);   // the backend has writeOffItem
+  const [writeOff, setWriteOff] = useState(null);          // the item its dialog is open for
   const [costsModal, setCostsModal] = useState(null);   // {mode:"paid"|"adjust", warning}
   const shownShipment = useRef("");
   shownShipment.current = shipment?.shipment_id || "";
@@ -2826,12 +2875,12 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
   const putItems = (id, list) => { if(shownShipment.current===id) setItemState({id, items:list}); };
   async function loadItems(id){
     let list=null;
-    try{ const r=await apiFetch({action:"getItems",shipment_id:id}); if(r&&r.success===true&&Array.isArray(r.items)) list=r.items; }catch(e){}
+    try{ const r=await apiFetch({action:"getItems",shipment_id:id}); if(r&&r.success===true&&Array.isArray(r.items)){ list=r.items; setCanWriteOff(!!r.write_off); } }catch(e){}
     putItems(id, list);
     return list;
   }
   const inHand = ITEM_STAGES.includes(shipment?.stage);
-  useEffect(()=>{ setCostsModal(null); },[shipment?.shipment_id]);
+  useEffect(()=>{ setCostsModal(null); setWriteOff(null); },[shipment?.shipment_id]);
   useEffect(()=>{
     if(shipment&&inHand) loadItems(shipment.shipment_id);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2845,6 +2894,18 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
       alert("Item change not saved: "+((r&&r.error)||"no response"));
     }catch(e){ alert("Item change not saved: "+(e.message||e)); }
     return null;
+  }
+  async function confirmWriteOff({reason, note}){
+    const id=shipment.shipment_id;
+    let r=null;
+    try{ r=await apiPost({action:"writeOffItem", item_id:writeOff.item_id, shipment_id:id, reason, note}); }
+    catch(e){ return "Not saved: "+(e.message||e); }
+    if(!r||!r.success) return "Not saved: "+((r&&r.error)||"no response");
+    _salesCache.rows=null;   // the Sales block below reads the new row
+    putItems(id, r.items);
+    if((r.clear_bins||[]).includes(id)) onUpdate({...shipment, bin_number:""});
+    setWriteOff(null);
+    return "";
   }
   // Appraise lines → items. Quiet on failure: without a split the shipment
   // simply counts as one item.
@@ -3529,6 +3590,8 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
       <ItemCostsModal key={costsModal.mode+liveItems(items).map(x=>x.item_id).join()} shipment={shipment} items={items||[]} mode={costsModal.mode} warning={costsModal.warning}
         onConfirm={confirmCosts} onClose={()=>setCostsModal(null)}/>
     )}
+    {writeOff && <WriteOffModal name={writeOff.description} cost={writeOff.cost} linked hold={shipmentHoldUntil(shipment)}
+      onConfirm={confirmWriteOff} onClose={()=>setWriteOff(null)}/>}
     {showOfferPrompt && (
       <OfferPromptModal
         shipment={shipment}
@@ -3675,12 +3738,12 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
             {shipment.appraised_value&&<div style={{fontSize:11,color:G.muted}}>Appraised: {fmt$(shipment.appraised_value)}</div>}
             {shipment.payment_method&&<div style={{fontSize:11,color:G.muted}}>via {shipment.payment_method} {shipment.payment_info}</div>}
           </div>}
-          {shipment.purchase_price&&<ShipmentSales shipment={shipment} allShipments={allShipments}/>}
+          {shipment.purchase_price&&<ShipmentSales key={shipment.shipment_id+(items||[]).filter(x=>x.status==="written_off").length} shipment={shipment} allShipments={allShipments}/>}
           <Field label="Shipping Type" value={shipment.shipping_type}/>
           <InlineBinEditor shipment={shipment} onUpdate={onUpdate}/>
           <InspectionPanel shipment={shipment} onUpdate={onUpdate}/>
           {items && <ItemsPanel key={shipment.shipment_id} shipment={shipment} items={items} logs={localLogs} onAction={itemAction}
-            onAdjust={warning=>setCostsModal({mode:"adjust", warning})}/>}
+            onAdjust={warning=>setCostsModal({mode:"adjust", warning})} onWriteOff={canWriteOff?setWriteOff:null}/>}
           <NotesPanel shipment={shipment}/>
         </div>
         <div style={{display:"flex",flexDirection:"column",gap:12}}>
@@ -5437,7 +5500,8 @@ function SalesTab({shipments, customers}) {
                </td>
                <td style={{padding:"10px 12px",textAlign:"right",fontSize:12,color:G.muted}}>{s.margin!==null?s.margin.toFixed(0)+"%":"—"}{s.imputed && <span style={{color:G.gold,fontWeight:700}}>*</span>}</td>
                <td style={{padding:"10px 12px",textAlign:"right"}}>
-                 {s.type==="melt" ? <span style={{fontSize:11,color:G.muted}} title="Written when the lot was settled">from lot</span> : <>
+                 {s.type==="melt" ? <span style={{fontSize:11,color:G.muted}} title="Written when the lot was settled">from lot</span>
+                 : isItemWriteOff(sale) ? <span style={{fontSize:11,color:G.muted}} title="Written by Gift / write off on the item">from item</span> : <>
                  <Btn v="ghost" small onClick={()=>setEditingSale(sale)}>Edit</Btn>
                  <Btn v="ghost" small onClick={async()=>{
                    if(!confirm("Delete this sale?")) return;
@@ -7864,6 +7928,8 @@ function InventoryTab({onOpenShipment}) {
   // Lots view, and so no lot action is ever POSTed to a version without them.
   const [lots,setLots]       = useState(null);
   const [picked,setPicked]   = useState({});      // rowKey → true, ticked for Add to lot
+  const [rowMenu,setRowMenu] = useState(null);    // {row, x, y}: the open ⋯ menu
+  const [writeOff,setWriteOff] = useState(null);  // the row its dialog is open for
   const [planF,setPlanF]     = useState("all");   // all | ebay | melt | beached | hold | none
   const [chanF,setChanF]     = useState("all");   // all | an ITEM_CHANNELS value
   // Manual items (Inventory Items tab): the add form and the one row open for edit.
@@ -7956,6 +8022,19 @@ function InventoryTab({onOpenShipment}) {
     }catch(e){ alert("Couldn't save "+x.shipment_id+": "+(e.message||e)); }
     setBusy("");
   }
+  async function confirmWriteOff({reason, note}){
+    const x = writeOff;
+    try{
+      const r = await apiPost({action:"writeOffItem", item_id:x.item_id||"", shipment_id:x.kind==="manual"?"":x.shipment_id, reason, note});
+      if(!r || !r.success) return "Not saved: "+((r&&r.error)||"no response");
+    }catch(e){ return "Not saved: "+(e.message||e); }
+    _salesCache.rows = null;
+    setWriteOff(null);
+    await load();
+    return "";
+  }
+  // Paid for and here. data.write_off: the backend has the action.
+  const canWriteOff = x => !!(data&&data.write_off) && (x.kind==="manual" || ["pending_leadsonline","complete"].includes(x.stage));
   function openList(item){
     setLForm({where:"eBay", other:"", price: item.appraised ? String(item.appraised) : "", url:""});
     setListing(rowKey(item));
@@ -8135,11 +8214,16 @@ function InventoryTab({onOpenShipment}) {
           </td>
           <td style={{...td,textAlign:"left"}}>{chip("#F0EDE8",chanOf(x)==="unsorted"?G.muted:G.text,itemChannelLabel(chanOf(x)).toUpperCase(),"Channel")}</td>
           <td style={{...td,textAlign:"left"}} onClick={e=>e.stopPropagation()}>
+            <span style={{display:"inline-flex",alignItems:"center",gap:6}}>
+            {canWriteOff(x) && <button aria-label={"Actions for "+rowKey(x)} title="More actions" disabled={busy===x.shipment_id}
+              onClick={e=>{ const b=e.currentTarget.getBoundingClientRect(); setRowMenu({row:x, right:Math.max(8,window.innerWidth-b.right), top:Math.min(b.bottom+4,window.innerHeight-50)}); }}
+              style={{padding:"3px 8px",fontSize:13,fontWeight:700,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff",color:G.muted,cursor:"pointer"}}>⋯</button>}
             {x.kind==="manual" ? <span style={{color:G.muted}}>—</span> :
             <select title={x.items_in_shipment>1?`Applies to all ${x.items_in_shipment} items in this shipment`:""} value={x.plan||""} disabled={busy===x.shipment_id} onChange={e=>savePlan(x,e.target.value)}
               style={{padding:"4px 6px",fontSize:12,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff"}}>
               {INV_PLANS.map(([v,label])=><option key={v} value={v}>{label}</option>)}
             </select>}
+            </span>
           </td>
           {editing && !binCol && binInput(x)}
         </tr>,
@@ -8196,6 +8280,12 @@ function InventoryTab({onOpenShipment}) {
 
   return <div style={{flex:1,overflow:"auto",padding:isMobile?12:24,background:G.bg}}>
     <div style={{display:"flex",alignItems:"center",gap:14,marginBottom:16,flexWrap:"wrap"}}>
+      {rowMenu && <div style={{position:"fixed",inset:0,zIndex:900}} onClick={()=>setRowMenu(null)}>
+        <button onClick={()=>setWriteOff(rowMenu.row)} style={{position:"fixed",right:rowMenu.right,top:rowMenu.top,padding:"9px 14px",fontSize:13,textAlign:"left",
+          background:"#fff",color:G.text,border:`1px solid ${G.border}`,borderRadius:8,boxShadow:"0 6px 20px rgba(0,0,0,0.18)",cursor:"pointer"}}>Gift / write off</button>
+      </div>}
+      {writeOff && <WriteOffModal name={writeOff.item||rowKey(writeOff)} cost={writeOff.paid} linked={writeOff.kind!=="manual"}
+        hold={writeOff.kind==="manual"?null:holdUntil(writeOff.hold_clears_on)} onConfirm={confirmWriteOff} onClose={()=>setWriteOff(null)}/>}
       <h2 style={{margin:0,fontSize:22,color:G.text}}>Inventory</h2>
       <div style={{fontSize:11,color:G.muted}}>
         {data?`${data.bin_count} bins · unsold stock · ${data.hold_days}-day hold from the purchase date`:"on the shelf and unsold"}

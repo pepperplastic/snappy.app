@@ -11,8 +11,8 @@
 //
 //  Status: inspected → on_hold (paid) → ready (30 days after the purchase date,
 //  same clock as inventory.gs). returned = went back to the sender. in_lot and
-//  melted are set by lots.gs. at_retail, sold, written_off are reserved —
-//  nothing sets them yet.
+//  melted are set by lots.gs. written_off = gifted, lost, etc (writeOffItem).
+//  at_retail and sold are reserved; nothing sets them yet.
 //
 //  item_id is ITM-00001…, except stock that never was a shipment, which keeps
 //  its INV-001 id and has a blank shipment_id.
@@ -255,10 +255,11 @@ function _itmOut(shipmentId, ship) {
 // ── Actions ────────────────────────────────────────────────────────────
 
 // success:true is also how the CRM knows this version of the backend is live;
-// it never POSTs an item action until it has seen it.
+// it never POSTs an item action until it has seen it. write_off is the same
+// signal for writeOffItem, which came later.
 function getItems(shipmentId) {
   if (!shipmentId) return { success: false, error: 'shipment_id required' };
-  return { success: true, items: _itmOut(shipmentId) };
+  return { success: true, write_off: true, items: _itmOut(shipmentId) };
 }
 
 // From an appraise run: one item per line, replacing items still "inspected".
@@ -394,6 +395,79 @@ function confirmItems(parsed) {
   return { success: true, items: _itmOut(id, ship) };
 }
 
+// Gift / write off one item: status written_off, proceeds 0, off the shelf. An
+// item from a shipment also gets a $0 Sales row carrying its cost, type
+// discretionary for a gift and loss for anything else; manual (INV-) stock gets
+// no Sales row. The 538 hold does not block it; the CRM warns. A shipment nobody
+// split has a blank item_id and gets its one Items row here.
+var ITM_WRITE_OFF_REASONS = ['gift', 'loss', 'returned to customer', 'other'];
+function writeOffItem(parsed) {
+  var reason = String(parsed.reason || '').trim().toLowerCase();
+  if (ITM_WRITE_OFF_REASONS.indexOf(reason) === -1) return { success: false, error: 'pick a reason' };
+  var typed = _itmClean('note', parsed.note).replace(/\s+/g, ' ').slice(0, 300);
+  var why = reason + (typed ? ': ' + typed : '');
+
+  var converted = _itmConvertManual();
+  if (converted.length) { SpreadsheetApp.flush(); _itmMirror(converted); }
+  var now = new Date(), nowIso = now.toISOString(), all = _itmAll();
+  var itemId = String(parsed.item_id || '').trim(), shipId = String(parsed.shipment_id || '').trim();
+  var x = itemId ? all.filter(function (y) { return String(y.item_id) === itemId; })[0] : null;
+  if (itemId && !x) return { success: false, error: 'item ' + itemId + ' not found' };
+  if (x) shipId = String(x.shipment_id || '').trim();
+  var shipById = _salesShipById(), ship = shipId ? shipById[shipId] : null;
+  if (!x && !ship) return { success: false, error: 'shipment ' + shipId + ' not found' };
+  if (shipId && !ship) return { success: false, error: 'shipment ' + shipId + ' not found' };
+  var mine = shipId ? all.filter(function (y) { return String(y.shipment_id) === shipId; }) : [];
+  if (!x && mine.length) return { success: false, error: shipId + ' changed, refresh and try again' };
+  if (x && ITM_LIVE.indexOf(x.status) === -1) return { success: false, error: x.item_id + ' is ' + String(x.status).replace(/_/g, ' ') + ' and can\'t be written off' };
+  if (ship && ITM_PAID_STAGES.indexOf(String(ship.stage || '').toLowerCase().trim()) === -1) {
+    return { success: false, error: shipId + ' isn\'t marked paid yet' };
+  }
+
+  var cost = x ? _itmMoney(x.cost) : 0, closes = false;
+  var patch = { status: 'written_off', proceeds: 0, proceeds_at: nowIso, bin: '' };
+  if (ship) {
+    var allSales = getSales(), state = _salesStateIndex(allSales, shipById)[shipId];
+    // A run that died after the Sales row was written picks up from there.
+    var prior = itemId ? allSales.filter(function (s) { return _saleIsItemWriteOff(s) && String(s.notes).split(' ')[0] === itemId; })[0] : null;
+    if (!prior && state && state.closed) return { success: false, error: shipId + ' is already sold' };
+    closes = !mine.some(function (y) { return y !== x && (y.status === 'in_lot' || ITM_LIVE.indexOf(y.status) !== -1); });
+    if (prior) cost = _itmMoney(prior.cost_basis);
+    else {
+      // The cost it shows on the shelf, partial sales included, so shelf plus
+      // written off always equals what the shelf was before.
+      var shown = itmShipmentView(ship, mine, _invShelfTotals(ship, state, now)).filter(function (y) { return y.item_id === itemId; })[0];
+      cost = Math.min(shown ? _itmMoney(shown.cost) : 0, state ? state.remaining_cost : _itmMoney(ship.purchase_price));
+    }
+    patch.cost = cost;
+  }
+  if (!x) {
+    x = _itmFromShipment(ship);
+    Object.keys(patch).forEach(function (k) { x[k] = patch[k]; });
+    // Off the shelf only once the Sales row is in: until then it is a plain item.
+    x.status = 'on_hold'; x.bin = _itmShipBin(ship); x.proceeds = ''; x.proceeds_at = '';
+    _itmAppend([x], all);
+    SpreadsheetApp.flush();
+    x = _itmFind(x.item_id);
+  }
+  if (ship && !prior) {
+    _lotAppendSales([{
+      shipment_ids: shipId, buyer_name: reason === 'gift' ? 'Gift' : 'Write-off', amount: 0,
+      sale_date: Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      notes: x.item_id + ' ' + x.description, created_at: nowIso, sale_type: reason === 'gift' ? 'discretionary' : 'loss',
+      cost_basis: cost, closes_shipment: closes ? 'TRUE' : 'FALSE', item_note: why,
+    }]);
+  }
+  // Manual stock has no Sales row, so the item itself has to say why.
+  var oldNote = String(x.note || '').trim();
+  patch.note = _itmClean('note', oldNote ? oldNote + ' | ' + why : why);
+  _itmPatch(x, patch);
+  _itmMirror([x]);
+  Logger.log('writeOffItem ' + x.item_id + ' (' + (shipId || 'manual') + '): ' + why + ', cost $' + cost + (closes ? ', closes ' + shipId : ''));
+  return { success: true, item_id: x.item_id, closed: closes, clear_bins: closes || (ship && !mine.some(function (y) { return y.item_id !== x.item_id && ITM_LIVE.indexOf(y.status) !== -1; })) ? [shipId] : [],
+           items: shipId ? _itmOut(shipId, ship) : [] };
+}
+
 function _itmHandle(fn, parsed) {
   try { return _itmLocked(function () { return fn(parsed || {}); }); }
   catch (e) { Logger.log(fn.name + ' failed: ' + e); return { success: false, error: String(e && e.message || e) }; }
@@ -408,6 +482,15 @@ function handleUpdateItem(parsed)   { return _itmHandle(updateItem, parsed); }
 function handleDeleteItem(parsed)   { return _itmHandle(deleteItem, parsed); }
 function handleReturnItem(parsed)   { return _itmHandle(returnItem, parsed); }
 function handleConfirmItems(parsed) { return _itmHandle(confirmItems, parsed); }
+function handleWriteOffItem(parsed) {
+  var r = _itmHandle(writeOffItem, parsed);
+  // Outside the lock, like handleAddToLot: updateShipment takes it again.
+  (r.clear_bins || []).forEach(function (id) {
+    try { updateShipment(id, { bin_number: '' }); } catch (e) { Logger.log('write-off bin clear ' + id + ' (non-fatal): ' + e); }
+  });
+  if (r.success) _roiCacheBust();
+  return r;
+}
 
 // ── Hooks from the shipment writers ────────────────────────────────────
 
