@@ -7078,10 +7078,11 @@ function _saleIds(sale) {
 function _saleNum(v) { var n = parseFloat(String(v === undefined || v === null ? '' : v).replace(/[^0-9.\-]/g, '')); return isNaN(n) ? null : n; }
 function _saleTrue(v) { return v === true || /^(true|yes|1)$/i.test(String(v || '').trim()); }
 function _r2(n) { return Math.round(n * 100) / 100; }
-// A row writeOffItem wrote: its notes start with the item's id. A loss or
-// discretionary row typed in on the Sales tab doesn't.
+// A row writeOffItem wrote: buyer Gift / Write-off, notes starting with the
+// item's id. A loss or discretionary row typed in on the Sales tab isn't one.
 function _saleIsItemWriteOff(sale) {
-  return (sale.sale_type === 'loss' || sale.sale_type === 'discretionary') && /^ITM-\d+ /.test(String(sale.notes || ''));
+  return (sale.sale_type === 'loss' || sale.sale_type === 'discretionary') &&
+    /^(Gift|Write-off)$/.test(String(sale.buyer_name || '')) && /^(ITM|INV)-\d+ /.test(String(sale.notes || ''));
 }
 
 // shipment_id → { sales:[...], sold_amount, cost_consumed, closed, remaining_cost, remaining_appraised, paid, appraised }

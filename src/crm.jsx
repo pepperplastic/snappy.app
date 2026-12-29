@@ -2686,9 +2686,14 @@ function itemSpec(x){
 
 // ── Gift / write off ── one dialog for the shipment card and the Inventory tab.
 const WRITE_OFF_REASONS = [["gift","Gift"],["loss","Loss"],["returned to customer","Returned to customer"],["other","Other"]];
-// Sales rows the action writes: their notes start with the item id. Same test as
-// _saleIsItemWriteOff in Code.gs.
-const isItemWriteOff = sale => ["loss","discretionary"].includes(String(sale.sale_type||"")) && /^ITM-\d+ /.test(String(sale.notes||""));
+// Sales rows the action writes: buyer Gift / Write-off, notes starting with the
+// item id. Same test as _saleIsItemWriteOff in Code.gs.
+const isItemWriteOff = sale => ["loss","discretionary"].includes(String(sale.sale_type||"")) && /^(Gift|Write-off)$/.test(String(sale.buyer_name||"")) && /^(ITM|INV)-\d+ /.test(String(sale.notes||""));
+const isImputedGift = sale => sale.sale_type==="discretionary" && isItemWriteOff(sale) && /imputed/.test(String(sale.item_note||""));
+// What to tell the user when the saved credit isn't what they typed ("" = fine):
+// an Apps Script version from before gift values saves every gift at $0.
+const giftValueProblem = (sent, r) => sent.reason==="gift" && Math.abs(itemNum(r.proceeds)-itemNum(sent.value))>0.005
+  ? `Gift saved, but credited ${itemMoney(itemNum(r.proceeds))} instead of ${itemMoney(itemNum(sent.value))}. If the Apps Script version is out of date, publish a new one, then run fixGiftProceeds.` : "";
 // FL 538: 30 days from the purchase date, as itmHold in items.gs. null = cleared.
 function holdUntil(clearsIso){
   const t=clearsIso?new Date(clearsIso):null;
@@ -2699,16 +2704,19 @@ function shipmentHoldUntil(s){
   const d=new Date(s.purchased_at||s.paid_at||"");
   return holdUntil(isNaN(d.getTime())?"":new Date(d.getTime()+30*86400000).toISOString());
 }
-// onConfirm({reason, note}) returns an error message, or "" when saved.
-function WriteOffModal({name, cost, hold, linked, onConfirm, onClose}){
+// onConfirm({reason, note, value}) returns an error message, or "" when saved.
+function WriteOffModal({name, cost, est, hold, linked, onConfirm, onClose}){
   const [reason,setReason]=useState("gift");
   const [note,setNote]=useState("");
+  const [value,setValue]=useState(()=>centsText(Math.max(0,itemCents(est))));
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState("");
+  const gift=reason==="gift", credit=typedCents(value);
   async function save(){
     if(saving) return;
+    if(gift&&credit<0){ setError("Value to credit can't be negative."); return; }
     setSaving(true); setError("");
-    const err=await onConfirm({reason, note:note.trim()});
+    const err=await onConfirm({reason, note:note.trim(), ...(gift?{value:credit/100}:{})});
     if(err){ setError(err); setSaving(false); }
   }
   return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center"}} onClick={e=>{ e.stopPropagation(); if(e.target===e.currentTarget&&!saving) onClose(); }}>
@@ -2719,8 +2727,13 @@ function WriteOffModal({name, cost, hold, linked, onConfirm, onClose}){
       </div>
       {hold&&<div style={{background:"#FFF4E0",border:`1px solid ${G.orange}44`,borderRadius:8,padding:"8px 12px",fontSize:12,color:G.text}}>⚠ Chapter 538 hold until {hold}</div>}
       <Sel label="Reason" value={reason} onChange={e=>setReason(e.target.value)} options={WRITE_OFF_REASONS.map(([value,label])=>({value,label}))}/>
+      {gift&&<div style={{display:"flex",flexDirection:"column",gap:4}}>
+        <style>{PLAIN_NUM_CSS}</style>
+        <span style={{color:G.muted,fontSize:11,fontWeight:600,letterSpacing:"0.04em",textTransform:"uppercase"}}>Value to credit</span>
+        <NumInput label="Value to credit" prefix="$" width={130} value={value} onChange={setValue}/>
+      </div>}
       <Inp label="Recipient / note (optional)" value={note} onChange={e=>setNote(e.target.value)}/>
-      <div style={{fontSize:12,color:G.muted}}>{linked?`Leaves inventory and adds a $0 ${reason==="gift"?"discretionary":"loss"} row to Sales.`:"Leaves inventory. Manual item, so no Sales row."} There is no undo.</div>
+      <div style={{fontSize:12,color:G.muted}}>{gift?`Leaves inventory and adds a ${itemMoney(Math.max(0,credit)/100)} discretionary row to Sales.`:linked?"Leaves inventory and adds a $0 loss row to Sales.":"Leaves inventory. Manual item, so no Sales row."} There is no undo.</div>
       {error&&<div style={{color:G.red,fontSize:12}}>{error}</div>}
       <div style={{display:"flex",gap:8}}>
         <Btn v="danger" disabled={saving} onClick={save}>{saving?"Saving…":"Confirm"}</Btn>
@@ -2807,7 +2820,7 @@ function ItemsPanel({shipment, items, logs, onAction, onAdjust, onWriteOff}){
           </div>
           <div style={{color:G.muted,marginTop:2}}>
             {itemSpec(x)} · est. {itemMoney(itemNum(x.est_value))}{String(x.cost)!==""?` · cost ${itemMoney(itemNum(x.cost))}`:""} · {itemChannelLabel(x.channel)}
-            {x.lot_id?` · ${x.lot_id}`:""}{x.status==="melted"?` · proceeds ${itemMoney(itemNum(x.proceeds))}`:""}{x.status==="written_off"&&x.note?` · ${x.note}`:""}
+            {x.lot_id?` · ${x.lot_id}`:""}{x.status==="melted"?` · proceeds ${itemMoney(itemNum(x.proceeds))}`:""}{x.status==="written_off"&&itemNum(x.proceeds)>0?` · credited ${itemMoney(itemNum(x.proceeds))}`:""}{x.status==="written_off"&&x.note?` · ${x.note}`:""}
           </div>
           {editId===x.item_id&&isLive&&<ItemEditor item={x} choices={choices} busy={busy} onCancel={()=>setEditId(null)}
             onSave={async updates=>{ if(await run({action:"updateItem",item_id:x.item_id,updates})) setEditId(null); }}/>}
@@ -2895,16 +2908,17 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
     }catch(e){ alert("Item change not saved: "+(e.message||e)); }
     return null;
   }
-  async function confirmWriteOff({reason, note}){
+  async function confirmWriteOff(sent){
     const id=shipment.shipment_id;
     let r=null;
-    try{ r=await apiPost({action:"writeOffItem", item_id:writeOff.item_id, shipment_id:id, reason, note}); }
+    try{ r=await apiPost({action:"writeOffItem", item_id:writeOff.item_id, shipment_id:id, ...sent}); }
     catch(e){ return "Not saved: "+(e.message||e); }
     if(!r||!r.success) return "Not saved: "+((r&&r.error)||"no response");
     _salesCache.rows=null;   // the Sales block below reads the new row
     putItems(id, r.items);
     if((r.clear_bins||[]).includes(id)) onUpdate({...shipment, bin_number:""});
     setWriteOff(null);
+    const problem=giftValueProblem(sent, r); if(problem) alert(problem);
     return "";
   }
   // Appraise lines → items. Quiet on failure: without a split the shipment
@@ -3590,7 +3604,7 @@ function DetailPane({shipment,customer,contactLogs,allShipments,allCustomers,onU
       <ItemCostsModal key={costsModal.mode+liveItems(items).map(x=>x.item_id).join()} shipment={shipment} items={items||[]} mode={costsModal.mode} warning={costsModal.warning}
         onConfirm={confirmCosts} onClose={()=>setCostsModal(null)}/>
     )}
-    {writeOff && <WriteOffModal name={writeOff.description} cost={writeOff.cost} linked hold={shipmentHoldUntil(shipment)}
+    {writeOff && <WriteOffModal name={writeOff.description} cost={writeOff.cost} est={writeOff.est_value} linked hold={shipmentHoldUntil(shipment)}
       onConfirm={confirmWriteOff} onClose={()=>setWriteOff(null)}/>}
     {showOfferPrompt && (
       <OfferPromptModal
@@ -5310,11 +5324,13 @@ function SalesTab({shipments, customers}) {
     // used up — so several partial sales of one shipment add up to its paid
     // amount once, never once per row. Blank (pre-migration) = whole shipment.
     const cb = saleNum(sale.cost_basis);
-    // A melt row always knows its cost, even for stock that never was a shipment.
-    if ((ships.length > 0 || type === "melt") && cb !== null) totalCost = cb;
+    // Melt and item write-off rows always know their cost, even for stock that
+    // never was a shipment.
+    const fromItem = type === "melt" || isItemWriteOff(sale);
+    if ((ships.length > 0 || fromItem) && cb !== null) totalCost = cb;
     // No linked shipments (refiner, bulk melt, or simply unmatched) → impute
     // cost at the assumed margin.
-    if (isRefinerSale(sale) && !hasManual && revenue > 0 && type !== "melt") {
+    if (isRefinerSale(sale) && !hasManual && revenue > 0 && !fromItem) {
       assumedPct = saleAssumedMarginPct(sale);
       totalCost = revenue * (1 - assumedPct/100);
       imputed = true;
@@ -6603,7 +6619,7 @@ function computeRealizedMargin(sales, shipments, excludeOver, inventoryRec) {
   const isExcluded = s => excludeOver>0 && (parseFloat(s.purchase_price)||0) > excludeOver;
   const typeOf = sale => { const t=String(sale.sale_type||"").toLowerCase().trim(); return (t==="loss"||t==="expected"||t==="discretionary"||t==="melt")?t:"sale"; };
 
-  let gross=0, fees=0, expected=0, lossCost=0, excludedSales=0;
+  let gross=0, imputed=0, fees=0, expected=0, lossCost=0, excludedSales=0;
   sales.forEach(sale=>{
     const ids = String(sale.shipment_ids||"").split(",").map(x=>x.trim()).filter(Boolean);
     const linked = ids.map(id=>shipById[id]).filter(Boolean);
@@ -6617,6 +6633,7 @@ function computeRealizedMargin(sales, shipments, excludeOver, inventoryRec) {
       return;
     }
     gross += amt;
+    if (isImputedGift(sale)) imputed += amt;
     // A sale's expected back end is a projection like an expected row: it goes
     // to `expected`, never gross, and no fee comes off it.
     if (t==="sale") expected += Math.max(0, parseFloat(sale.expected_extra)||0);
@@ -6640,7 +6657,7 @@ function computeRealizedMargin(sales, shipments, excludeOver, inventoryRec) {
 
   const cost = paid + lossCost;
   const margin = gross - fees + expected + inventory - cost;
-  return { gross, fees, expected, inventory, inventoryUpdated, paid, lossCost, cost, purchases, margin, excludedSales, excludedPaid };
+  return { gross, imputed, fees, expected, inventory, inventoryUpdated, paid, lossCost, cost, purchases, margin, excludedSales, excludedPaid };
 }
 
 function RoiTab({shipments}) {
@@ -6949,7 +6966,7 @@ function RoiTab({shipments}) {
         ["Gross sales", show(grossV, v=>money(v)),
           mark(R ? ("sale + melt + discretionary"+(R.expected>0?` · incl. ${money(R.expected)} expected`:"")) : "appraised value of this slice"),
           R
-            ? `Sum of the amount on Sales tab rows of type sale, melt (settled refiner lots) and discretionary — gifted or kept items are realized, so they count; loss rows never do. Gross means before fees.${R.expected>0?` It also carries ${money(R.expected)} expected — expected-type rows plus the expected back end on sale rows — which is money not yet received.`:""} All-time and business-wide.`
+            ? `Sum of the amount on Sales tab rows of type sale, melt (settled refiner lots) and discretionary — gifted or kept items are realized, so they count; loss rows never do. Gross means before fees.${R.expected>0?` It also carries ${money(R.expected)} expected — expected-type rows plus the expected back end on sale rows — which is money not yet received.`:""} All-time and business-wide.${R.imputed>0?`\nincl. ${money(R.imputed)} imputed (gifts)`:""}`
             : "On the appraised basis there are no sales to total, so this is the appraised value of the purchased shipments in the filtered slice — what they're worth to us, not what anything sold for."],
         ["Fees", show(feesV, v=>"−"+money(v)),
           mark(R ? `${EBAY_FEE_PCT}% on eBay sales` : "not applicable"),
@@ -8022,14 +8039,16 @@ function InventoryTab({onOpenShipment}) {
     }catch(e){ alert("Couldn't save "+x.shipment_id+": "+(e.message||e)); }
     setBusy("");
   }
-  async function confirmWriteOff({reason, note}){
+  async function confirmWriteOff(sent){
     const x = writeOff;
+    let r = null;
     try{
-      const r = await apiPost({action:"writeOffItem", item_id:x.item_id||"", shipment_id:x.kind==="manual"?"":x.shipment_id, reason, note});
+      r = await apiPost({action:"writeOffItem", item_id:x.item_id||"", shipment_id:x.kind==="manual"?"":x.shipment_id, ...sent});
       if(!r || !r.success) return "Not saved: "+((r&&r.error)||"no response");
     }catch(e){ return "Not saved: "+(e.message||e); }
     _salesCache.rows = null;
     setWriteOff(null);
+    const problem = giftValueProblem(sent, r); if(problem) alert(problem);
     await load();
     return "";
   }
@@ -8284,7 +8303,7 @@ function InventoryTab({onOpenShipment}) {
         <button onClick={()=>setWriteOff(rowMenu.row)} style={{position:"fixed",right:rowMenu.right,top:rowMenu.top,padding:"9px 14px",fontSize:13,textAlign:"left",
           background:"#fff",color:G.text,border:`1px solid ${G.border}`,borderRadius:8,boxShadow:"0 6px 20px rgba(0,0,0,0.18)",cursor:"pointer"}}>Gift / write off</button>
       </div>}
-      {writeOff && <WriteOffModal name={writeOff.item||rowKey(writeOff)} cost={writeOff.paid} linked={writeOff.kind!=="manual"}
+      {writeOff && <WriteOffModal name={writeOff.item||rowKey(writeOff)} cost={writeOff.paid} est={writeOff.appraised} linked={writeOff.kind!=="manual"}
         hold={writeOff.kind==="manual"?null:holdUntil(writeOff.hold_clears_on)} onConfirm={confirmWriteOff} onClose={()=>setWriteOff(null)}/>}
       <h2 style={{margin:0,fontSize:22,color:G.text}}>Inventory</h2>
       <div style={{fontSize:11,color:G.muted}}>

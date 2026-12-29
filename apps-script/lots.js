@@ -348,7 +348,7 @@ function _lotBackfill(dryRun) {
     c.total_cost = _itmMoney(_itmSum(rows, function (r) { return r.cost; }));
     if (dryRun || !rows.length) return c;
 
-    _lotEnsureHistoricalColumn();
+    _itmEnsureColumn('historical');
     _itmAppend(rows, all);
     var lots = _lotAll();
     var lot = lots.filter(function (l) { return l.lot_id === LOT_HISTORICAL; })[0] ||
@@ -364,11 +364,4 @@ function _lotBackfill(dryRun) {
   Logger.log((dryRun ? '[DRY RUN] ' : '') + 'backfillMeltedShipments: ' + JSON.stringify(out));
   if (!dryRun && out.created) pgReconcileItems();
   return out;
-}
-
-function _lotEnsureHistoricalColumn() {
-  var sheet = _itmSheet(true);
-  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-  if (headers.indexOf('historical') !== -1) return;
-  sheet.getRange(1, headers.length + 1).setValue('historical').setFontWeight('bold').setBackground('#1A1816').setFontColor('#C8953C');
 }

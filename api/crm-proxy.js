@@ -336,6 +336,7 @@ async function pgGetItems(params) {
       .eq('shipment_id', shipId).order('legacy_id', { ascending: true }));
   return {
     success: true,
+    write_off: true,   // as in items.gs: the CRM shows Gift / write off
     items: rows.map((r) => {
       const out = { item_id: s(r.legacy_id), shipment_id: shipLegacy };
       for (const k of ITEM_FIELDS) out[k] = s(r[k]);

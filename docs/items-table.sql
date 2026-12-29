@@ -20,9 +20,11 @@ create table if not exists items (
   proceeds     numeric,
   proceeds_at  timestamptz,
   note         text,
-  historical   boolean                             -- melted before lots existed
+  historical   boolean,                            -- melted before lots existed
+  imputed      boolean                             -- proceeds is a gift's credited value
 );
 alter table items add column if not exists historical boolean;   -- table made before Dec 28
+alter table items add column if not exists imputed boolean;      -- table made before Dec 29
 create index if not exists items_shipment_id_idx on items (shipment_id);
 
 -- Server-only, like the other tables: the service key bypasses RLS and no

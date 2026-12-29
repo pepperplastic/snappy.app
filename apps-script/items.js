@@ -24,7 +24,8 @@
 var ITEMS_TAB = 'Items';
 var ITEMS_COLS = ['item_id', 'shipment_id', 'created_at', 'description', 'metal', 'karat', 'weight_g',
   'est_value', 'cost', 'channel', 'status', 'bin', 'lot_id', 'proceeds', 'proceeds_at', 'note',
-  'historical'];   // TRUE only on lots.gs backfill rows
+  'historical',   // TRUE only on lots.gs backfill rows
+  'imputed'];     // TRUE = proceeds is a gift's credited value, not money received
 var ITM_METALS = ['', 'gold', 'silver', 'platinum', 'plated', 'other'];
 var ITM_CHANNELS = ['gold_scrap', 'scrap', 'retail', 'keep', 'unsorted'];
 var ITM_LIVE = ['inspected', 'on_hold', 'ready'];          // still here, not in a lot or sold
@@ -156,6 +157,14 @@ function _itmShip(shipmentId) {
   return _sheetRowByValue(TAB.SHIPMENTS, 'shipment_id', shipmentId);
 }
 function _itmShipBin(ship) { return String(ship.bin_number === undefined || ship.bin_number === null ? '' : ship.bin_number).trim(); }
+
+// Adds a column the live sheet predates.
+function _itmEnsureColumn(col) {
+  var sheet = _itmSheet(true);
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  if (headers.indexOf(col) !== -1) return;
+  sheet.getRange(1, headers.length + 1).setValue(col).setFontWeight('bold').setBackground('#1A1816').setFontColor('#C8953C');
+}
 
 // All writes are serialized: two quick saves must not hand out the same id or
 // shift rows under each other. The web app, triggers and editor all run as the
@@ -395,17 +404,21 @@ function confirmItems(parsed) {
   return { success: true, items: _itmOut(id, ship) };
 }
 
-// Gift / write off one item: status written_off, proceeds 0, off the shelf. An
-// item from a shipment also gets a $0 Sales row carrying its cost, type
-// discretionary for a gift and loss for anything else; manual (INV-) stock gets
-// no Sales row. The 538 hold does not block it; the CRM warns. A shipment nobody
+// Gift / write off one item: status written_off, off the shelf. A gift is
+// credited at parsed.value (its est_value when not given): that is its proceeds,
+// imputed = TRUE, and the amount of its discretionary Sales row. Every other
+// reason is proceeds 0 and a $0 loss row. Manual (INV-) stock gets a Sales row
+// for a gift only: ROI counts gross from Sales, so the value has to be there.
+// The 538 hold does not block it; the CRM warns. A shipment nobody
 // split has a blank item_id and gets its one Items row here.
 var ITM_WRITE_OFF_REASONS = ['gift', 'loss', 'returned to customer', 'other'];
 function writeOffItem(parsed) {
   var reason = String(parsed.reason || '').trim().toLowerCase();
   if (ITM_WRITE_OFF_REASONS.indexOf(reason) === -1) return { success: false, error: 'pick a reason' };
   var typed = _itmClean('note', parsed.note).replace(/\s+/g, ' ').slice(0, 300);
-  var why = reason + (typed ? ': ' + typed : '');
+  var why = reason + (typed ? ': ' + typed : ''), gift = reason === 'gift';
+  var rawValue = String(parsed.value === undefined || parsed.value === null ? '' : parsed.value).replace(/[$,\s]/g, '');
+  if (gift && rawValue && !/^\d*\.?\d+$|^\d+\.$/.test(rawValue)) return { success: false, error: 'value to credit must be a number' };
 
   var converted = _itmConvertManual();
   if (converted.length) { SpreadsheetApp.flush(); _itmMirror(converted); }
@@ -425,11 +438,14 @@ function writeOffItem(parsed) {
   }
 
   var cost = x ? _itmMoney(x.cost) : 0, closes = false;
-  var patch = { status: 'written_off', proceeds: 0, proceeds_at: nowIso, bin: '' };
+  var value = !gift ? 0 : _itmMoney(parsed.value === undefined || parsed.value === null ? (x || { est_value: ship.appraised_value }).est_value : rawValue);
+  // A run that died after the Sales row was written picks up from there.
+  var allSales = getSales(), prior = itemId ? _itmWriteOffSale(allSales, itemId) : null;
+  if (prior) value = _itmMoney(prior.amount);
+  _itmEnsureColumn('imputed');
+  var patch = { status: 'written_off', proceeds: value, proceeds_at: nowIso, bin: '', imputed: gift ? 'TRUE' : '' };
   if (ship) {
-    var allSales = getSales(), state = _salesStateIndex(allSales, shipById)[shipId];
-    // A run that died after the Sales row was written picks up from there.
-    var prior = itemId ? allSales.filter(function (s) { return _saleIsItemWriteOff(s) && String(s.notes).split(' ')[0] === itemId; })[0] : null;
+    var state = _salesStateIndex(allSales, shipById)[shipId];
     if (!prior && state && state.closed) return { success: false, error: shipId + ' is already sold' };
     closes = !mine.some(function (y) { return y !== x && (y.status === 'in_lot' || ITM_LIVE.indexOf(y.status) !== -1); });
     if (prior) cost = _itmMoney(prior.cost_basis);
@@ -445,27 +461,75 @@ function writeOffItem(parsed) {
     x = _itmFromShipment(ship);
     Object.keys(patch).forEach(function (k) { x[k] = patch[k]; });
     // Off the shelf only once the Sales row is in: until then it is a plain item.
-    x.status = 'on_hold'; x.bin = _itmShipBin(ship); x.proceeds = ''; x.proceeds_at = '';
+    x.status = 'on_hold'; x.bin = _itmShipBin(ship); x.proceeds = ''; x.proceeds_at = ''; x.imputed = '';
     _itmAppend([x], all);
     SpreadsheetApp.flush();
     x = _itmFind(x.item_id);
   }
-  if (ship && !prior) {
-    _lotAppendSales([{
-      shipment_ids: shipId, buyer_name: reason === 'gift' ? 'Gift' : 'Write-off', amount: 0,
-      sale_date: Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
-      notes: x.item_id + ' ' + x.description, created_at: nowIso, sale_type: reason === 'gift' ? 'discretionary' : 'loss',
-      cost_basis: cost, closes_shipment: closes ? 'TRUE' : 'FALSE', item_note: why,
-    }]);
-  }
-  // Manual stock has no Sales row, so the item itself has to say why.
+  if ((ship || gift) && !prior) _lotAppendSales([_itmWriteOffRow(x, shipId, gift, value, cost, closes, why, now)]);
+  // Manual stock may have no Sales row, so the item itself has to say why.
   var oldNote = String(x.note || '').trim();
   patch.note = _itmClean('note', oldNote ? oldNote + ' | ' + why : why);
   _itmPatch(x, patch);
   _itmMirror([x]);
-  Logger.log('writeOffItem ' + x.item_id + ' (' + (shipId || 'manual') + '): ' + why + ', cost $' + cost + (closes ? ', closes ' + shipId : ''));
-  return { success: true, item_id: x.item_id, closed: closes, clear_bins: closes || (ship && !mine.some(function (y) { return y.item_id !== x.item_id && ITM_LIVE.indexOf(y.status) !== -1; })) ? [shipId] : [],
+  Logger.log('writeOffItem ' + x.item_id + ' (' + (shipId || 'manual') + '): ' + why + ', cost $' + cost + (gift ? ', credited $' + value : '') + (closes ? ', closes ' + shipId : ''));
+  return { success: true, item_id: x.item_id, proceeds: value, closed: closes, clear_bins: closes || (ship && !mine.some(function (y) { return y.item_id !== x.item_id && ITM_LIVE.indexOf(y.status) !== -1; })) ? [shipId] : [],
            items: shipId ? _itmOut(shipId, ship) : [] };
+}
+
+function _itmWriteOffSale(sales, itemId) {
+  return sales.filter(function (s) { return _saleIsItemWriteOff(s) && String(s.notes).split(' ')[0] === String(itemId); })[0] || null;
+}
+function _itmWriteOffRow(x, shipId, gift, value, cost, closes, why, when) {
+  return {
+    shipment_ids: shipId, buyer_name: gift ? 'Gift' : 'Write-off', amount: value,
+    sale_date: Utilities.formatDate(when, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+    notes: x.item_id + ' ' + x.description, created_at: new Date().toISOString(), sale_type: gift ? 'discretionary' : 'loss',
+    manual_cost: shipId ? '' : cost, cost_basis: cost, closes_shipment: !shipId ? '' : closes ? 'TRUE' : 'FALSE',
+    item_note: why + (gift ? ' · imputed' : ''),
+  };
+}
+
+// Run from the editor. Gifts written off before they carried a value: proceeds =
+// est_value, imputed TRUE, and the same amount on the item's Sales row (added if
+// it has none, as manual stock didn't). Idempotent: imputed items are skipped.
+function fixGiftProceeds() {
+  var out = _itmLocked(function () {
+    _itmEnsureColumn('imputed');
+    var c = { fixed: 0, credited: 0, sales_updated: 0, sales_added: 0, no_est_value: 0, already_imputed: 0 };
+    var allSales = getSales(), changed = [];
+    _itmAll().forEach(function (x) {
+      if (x.status !== 'written_off') return;
+      // The note ends with the reason writeOffItem was given.
+      var said = String(x.note || '').match(/(?:^| \| )(gift|loss|returned to customer|other)(?=:| \||$)/g) || [];
+      if (!/gift$/.test(said[said.length - 1] || '')) return;
+      if (_saleTrue(x.imputed)) { c.already_imputed++; return; }
+      if (_itmNum(x.proceeds) !== 0) return;
+      var value = Math.max(0, _itmMoney(x.est_value)), shipId = String(x.shipment_id || '').trim();
+      if (!value) { c.no_est_value++; Logger.log('  ' + x.item_id + ' skipped: no est_value'); return; }
+      var sale = _itmWriteOffSale(allSales, x.item_id);
+      if (sale) {
+        var note = String(sale.item_note || '');
+        var r = updateSale(sale.sale_id, { amount: value, item_note: /imputed/.test(note) ? note : note + ' · imputed' });
+        if (!r.success) { Logger.log('  ' + x.item_id + ' skipped: ' + r.error); return; }
+        c.sales_updated++;
+      } else if (!shipId) {
+        var why = String(x.note).slice(String(x.note).lastIndexOf(said[said.length - 1])).replace(/^ \| /, '');
+        _lotAppendSales([_itmWriteOffRow(x, '', true, value, _itmMoney(x.cost), false, why, _invDate(x.proceeds_at) || new Date())]);
+        c.sales_added++;
+      } else { Logger.log('  ' + x.item_id + ' (' + shipId + ') skipped: its Sales row is missing'); return; }
+      _itmPatch(x, { proceeds: value, imputed: 'TRUE' });
+      changed.push(x);
+      c.fixed++;
+      c.credited = _itmMoney(c.credited + value);
+      Logger.log('  ' + x.item_id + ' · $' + value + ' · ' + x.description);
+    });
+    _itmMirror(changed);
+    return c;
+  });
+  Logger.log('fixGiftProceeds: ' + JSON.stringify(out));
+  if (out.fixed) _roiCacheBust();
+  return out;
 }
 
 function _itmHandle(fn, parsed) {
