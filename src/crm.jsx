@@ -7816,8 +7816,6 @@ function RulesCopy({c}) {
 function invMoney(v){ const n=parseFloat(v)||0; return "$"+n.toLocaleString(undefined,{maximumFractionDigits:0}); }
 function invDays(n){ return n===null||n===undefined ? "—" : n+"d"; }
 function listedDays(x){ const t=new Date(x.listed_at).getTime(); return isNaN(t)?0:Math.max(0,Math.floor((Date.now()-t)/86400000)); }
-const INV_PLANS = [["","—"],["ebay","eBay list"],["melt","Melt"],["beached","Beached Gold"],["hold","Hold"]];
-const invPlanLabel = p => (INV_PLANS.find(([v])=>v===p)||[])[1] || p;
 
 // ── Refiner lots (Dec 28) — backend apps-script/lots.js ───────────────────
 // The only typed amount is the settlement; refiner and tracking are optional.
@@ -7986,7 +7984,6 @@ function InventoryTab({onOpenShipment}) {
   const [picked,setPicked]   = useState({});      // rowKey → true, ticked for Add to lot
   const [rowMenu,setRowMenu] = useState(null);    // {row, x, y}: the open ⋯ menu
   const [writeOff,setWriteOff] = useState(null);  // the row its dialog is open for
-  const [planF,setPlanF]     = useState("all");   // all | ebay | melt | beached | hold | none
   const [chanF,setChanF]     = useState("all");   // all | an ITEM_CHANNELS value
   // Manual items (Inventory Items tab): the add form and the one row open for edit.
   const blankItem = ()=>({description:"", cost:"", appraised:"", bin:"", acquired_date:new Date().toISOString().slice(0,10), note:"", channel:"unsorted"});
@@ -8131,7 +8128,6 @@ function InventoryTab({onOpenShipment}) {
     if(status==="owned" && !x.purchased) return false;
     if(status==="pending" && x.purchased) return false;
     if(status==="listed" && !x.listed_on) return false;
-    if(planF==="none" ? !!x.plan : (planF!=="all" && x.plan!==planF)) return false;
     if(chanF!=="all" && chanOf(x)!==chanF) return false;
     if(window_!=="any"){
       const d = ageDays(x);
@@ -8167,13 +8163,13 @@ function InventoryTab({onOpenShipment}) {
     if(db==null) return -1;
     return db-da;
   });
-  const filtered = readyOnly || status!=="all" || window_!=="any" || planF!=="all" || chanF!=="all";
+  const filtered = readyOnly || status!=="all" || window_!=="any" || chanF!=="all";
   const allItems = Object.values(byBin).flat();
   // Listings live on the shipment, so count each shipment once.
   const listedItems = allItems.filter((x,i)=>x.listed_on && allItems.findIndex(y=>y.shipment_id===x.shipment_id)===i);
   const listedAsking = listedItems.reduce((t,x)=>t+(parseFloat(x.listed_price)||0),0);
-  const ebayItems = allItems.filter(x=>x.plan==="ebay");
-  const ebayAppraised = ebayItems.reduce((t,x)=>t+(parseFloat(x.appraised)||0),0);
+  const retailItems = allItems.filter(x=>chanOf(x)==="retail");
+  const retailAppraised = retailItems.reduce((t,x)=>t+(parseFloat(x.appraised)||0),0);
 
   // Owned stock on screen, by channel.
   const byChannel = ITEM_CHANNELS.map(([v,label])=>{
@@ -8246,7 +8242,6 @@ function InventoryTab({onOpenShipment}) {
           <td style={{...td,textAlign:"left"}}>
             <span style={{display:"inline-flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
               {x.kind==="manual" ? <span style={{color:G.muted}}>—</span> : <Badge stage={x.stage} sm/>}
-              {x.plan && chip("#F3EEFF",G.purple,invPlanLabel(x.plan).toUpperCase(),"Plan")}
               {x.partial_sales>0 && chip("#FFF4E0",G.orange,`PARTIAL ×${x.partial_sales}`,`${x.partial_sales} sale row${x.partial_sales!==1?"s":""} recorded — Paid and Appraised show what's left`)}
             </span>
           </td>
@@ -8403,9 +8398,9 @@ function InventoryTab({onOpenShipment}) {
         <div style={{fontSize:11,color:G.muted,marginTop:2}}>{invMoney(listedAsking)} asking</div>
       </div>
       <div style={card}>
-        <div style={{fontSize:11,color:G.muted,fontWeight:600}}>Earmarked eBay</div>
-        <div style={{fontSize:22,fontWeight:700,color:G.text,marginTop:2}}>{ebayItems.length}</div>
-        <div style={{fontSize:11,color:G.muted,marginTop:2}}>{invMoney(ebayAppraised)} appraised</div>
+        <div style={{fontSize:11,color:G.muted,fontWeight:600}}>Retail</div>
+        <div style={{fontSize:22,fontWeight:700,color:G.text,marginTop:2}}>{retailItems.length}</div>
+        <div style={{fontSize:11,color:G.muted,marginTop:2}}>{invMoney(retailAppraised)} appraised</div>
       </div>
     </div>}
 
@@ -8430,19 +8425,13 @@ function InventoryTab({onOpenShipment}) {
         return <button key={v} onClick={()=>setWindow(v)} style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",
           background:on?G.dark:"transparent",color:on?G.cream:G.muted,border:`1px solid ${on?G.dark:G.border}`}}>{label}</button>;
       })}
-      <span style={{fontSize:11,color:G.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.05em",marginLeft:8}}>Plan</span>
-      {[["all","All"],["ebay","eBay list"],["melt","Melt"],["beached","Beached Gold"],["hold","Hold"],["none","None"]].map(([v,label])=>{
-        const on = planF===v;
-        return <button key={v} onClick={()=>setPlanF(v)} style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",
-          background:on?G.dark:"transparent",color:on?G.cream:G.muted,border:`1px solid ${on?G.dark:G.border}`}}>{label}</button>;
-      })}
       <span style={{fontSize:11,color:G.muted,fontWeight:700,textTransform:"uppercase",letterSpacing:"0.05em",marginLeft:8}}>Channel</span>
       {[["all","All"],...ITEM_CHANNELS].map(([v,label])=>{
         const on = chanF===v;
         return <button key={v} onClick={()=>setChanF(v)} style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",
           background:on?G.dark:"transparent",color:on?G.cream:G.muted,border:`1px solid ${on?G.dark:G.border}`}}>{label}</button>;
       })}
-      {filtered && <button onClick={()=>{setStatus("all");setWindow("any");setReadyOnly(false);setPlanF("all");setChanF("all");}}
+      {filtered && <button onClick={()=>{setStatus("all");setWindow("any");setReadyOnly(false);setChanF("all");}}
         style={{padding:"5px 12px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",background:"transparent",color:G.muted,border:`1px dashed ${G.border}`}}>Clear filters</button>}
       </>}
     </div>}
