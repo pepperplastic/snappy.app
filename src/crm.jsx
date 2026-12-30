@@ -2585,8 +2585,8 @@ function NumInput({value, onChange, label, prefix, suffix, width=90, autoFocus})
   </span>;
 }
 const itemSelectStyle = {padding:"5px 8px",fontSize:12,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff"};
-function ChannelSelect({value,onChange}){
-  return <select value={value} onChange={e=>onChange(e.target.value)} style={itemSelectStyle}>
+function ChannelSelect({value,onChange,disabled,title,label}){
+  return <select value={value} disabled={disabled} title={title} aria-label={label||"Channel"} onChange={e=>onChange(e.target.value)} style={itemSelectStyle}>
     {ITEM_CHANNELS.map(([v,l])=><option key={v} value={v}>{l}</option>)}
   </select>;
 }
@@ -8043,16 +8043,21 @@ function InventoryTab({onOpenShipment}) {
     }catch(e){ alert("Couldn't save the listing: "+(e.message||e)); }
     setBusy("");
   }
-  // Plan writes go through setInventoryPlan, then reload — same as listings.
-  async function savePlan(item, plan){
-    setBusy(item.shipment_id);
+  // One item's channel, then reload — same as listings. A shipment nobody has
+  // split sends its shipment_id and the backend makes its one item.
+  async function saveChannel(x, channel){
+    setBusy(x.shipment_id);
     try{
-      const r = await apiPost({action:"setInventoryPlan", shipment_id:item.shipment_id, plan:plan||""});
+      const r = await apiPost(x.kind==="manual"
+        ? {action:"updateInventoryItem", id:x.shipment_id, updates:{channel}}
+        : {action:"updateItem", item_id:x.item_id||"", shipment_id:x.shipment_id, updates:{channel}});
       if(r && r.success) await load();
-      else alert("Couldn't save the plan: "+((r&&r.error)||"no response"));
-    }catch(e){ alert("Couldn't save the plan: "+(e.message||e)); }
+      else alert("Couldn't save the channel: "+((r&&r.error)||"no response"));
+    }catch(e){ alert("Couldn't save the channel: "+(e.message||e)); }
     setBusy("");
   }
+  // Never-split shipments need the backend that knows the above (data.channel_edit).
+  const canChannel = x => x.kind==="manual" || !!x.item_id || !!(data&&data.channel_edit);
   // Manual items: add / edit go straight to the Inventory Items tab, then reload.
   async function addItem(){
     setBusy("__add");
@@ -8217,7 +8222,6 @@ function InventoryTab({onOpenShipment}) {
         <th style={th}>Days</th>
         <th style={{...th,textAlign:"left"}}>Ready</th>
         <th style={{...th,textAlign:"left"}}>Channel</th>
-        <th style={{...th,textAlign:"left"}}>Plan</th>
         {editing && !binCol && <th style={{...th,textAlign:"left"}}>Bin</th>}
       </tr></thead>
       <tbody>
@@ -8270,23 +8274,19 @@ function InventoryTab({onOpenShipment}) {
                   : chip("#FFF4E5",G.orange,`HOLD ${x.hold_days_left}d`,`Hold clears ${String(x.hold_clears_on).slice(0,10)}`))
               : chip("#F0EDE8",G.muted,"NOT READY","Not purchased yet — the hold clock starts at purchase")}
           </td>
-          <td style={{...td,textAlign:"left"}}>{chip("#F0EDE8",chanOf(x)==="unsorted"?G.muted:G.text,itemChannelLabel(chanOf(x)).toUpperCase(),"Channel")}</td>
           <td style={{...td,textAlign:"left"}} onClick={e=>e.stopPropagation()}>
             <span style={{display:"inline-flex",alignItems:"center",gap:6}}>
             {canWriteOff(x) && <button aria-label={"Actions for "+rowKey(x)} title="More actions" disabled={busy===x.shipment_id}
               onClick={e=>{ const b=e.currentTarget.getBoundingClientRect(); setRowMenu({row:x, right:Math.max(8,window.innerWidth-b.right), top:Math.min(b.bottom+4,window.innerHeight-50)}); }}
               style={{padding:"3px 8px",fontSize:13,fontWeight:700,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff",color:G.muted,cursor:"pointer"}}>⋯</button>}
-            {x.kind==="manual" ? <span style={{color:G.muted}}>—</span> :
-            <select title={x.items_in_shipment>1?`Applies to all ${x.items_in_shipment} items in this shipment`:""} value={x.plan||""} disabled={busy===x.shipment_id} onChange={e=>savePlan(x,e.target.value)}
-              style={{padding:"4px 6px",fontSize:12,border:`1px solid ${G.border}`,borderRadius:6,background:"#fff"}}>
-              {INV_PLANS.map(([v,label])=><option key={v} value={v}>{label}</option>)}
-            </select>}
+            <ChannelSelect label={"Channel for "+rowKey(x)} value={chanOf(x)} onChange={v=>saveChannel(x,v)}
+              disabled={busy===x.shipment_id||!canChannel(x)} title={canChannel(x)?"":"Publish the new Apps Script version to change this one here"}/>
             </span>
           </td>
           {editing && !binCol && binInput(x)}
         </tr>,
         editItem===x.shipment_id && x.kind==="manual" && <tr key={x.shipment_id+"_edit"}>
-          <td colSpan={((editing||binCol)?11:10)+(lots?1:0)} style={{...td,textAlign:"left",background:"#FBF8F3"}} onClick={e=>e.stopPropagation()}>
+          <td colSpan={((editing||binCol)?10:9)+(lots?1:0)} style={{...td,textAlign:"left",background:"#FBF8F3"}} onClick={e=>e.stopPropagation()}>
             {itemFields(eForm, setEForm)}
             <div style={{display:"flex",gap:8,marginTop:10,alignItems:"center"}}>
               <Btn v="gold" small disabled={busy===x.shipment_id || !eForm.description.trim()} onClick={()=>saveItem(x)}>
@@ -8298,7 +8298,7 @@ function InventoryTab({onOpenShipment}) {
           </td>
         </tr>,
         listing===rowKey(x) && <tr key={rowKey(x)+"_list"}>
-          <td colSpan={((editing||binCol)?11:10)+(lots?1:0)} style={{...td,textAlign:"left",background:"#F7FAFF"}} onClick={e=>e.stopPropagation()}>
+          <td colSpan={((editing||binCol)?10:9)+(lots?1:0)} style={{...td,textAlign:"left",background:"#F7FAFF"}} onClick={e=>e.stopPropagation()}>
             <div style={{display:"flex",alignItems:"flex-end",gap:10,flexWrap:"wrap"}}>
               <div>
                 <div style={{fontSize:10,color:G.muted,fontWeight:700,textTransform:"uppercase",marginBottom:4}}>Where</div>

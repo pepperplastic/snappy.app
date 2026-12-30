@@ -285,13 +285,23 @@ function upsertItems(parsed) {
     return { success: true, skipped: 'items already past inspection', items: _itmOut(id, ship) };
   }
   if (!mine.length && shipmentSaleState(id).closed) return { success: true, skipped: 'already sold', items: [] };
+  // A channel picked before this run carries over: to the same piece, or from the
+  // one item standing for the whole box to its parts (scrap goes by metal).
+  var before = mine.filter(function (x) { return x.status === 'inspected' && x.channel && x.channel !== 'unsorted'; });
+  var whole = mine.length === 1 && before.length === 1 ? before[0].channel : '';
+  var channelFor = function (metal, desc, weight) {
+    var was = before.filter(function (x) { return String(x.description).toLowerCase() === desc.toLowerCase() && _itmNum(x.weight_g) === _itmNum(weight); })[0];
+    if (was) return was.channel;
+    if (whole) return LOT_KINDS.indexOf(whole) !== -1 ? itmChannelFromPlan('melt', metal, desc) : whole;
+    return itmChannelFromPlan(ship.plan, metal, desc);
+  };
   var lines = (Array.isArray(parsed.items) ? parsed.items : []).slice(0, 30);
   var rows = lines.map(function (l) {
     var metal = _itmClean('metal', l.metal), desc = _itmClean('description', l.description) || 'Item';
     return {
       shipment_id: id, description: desc, metal: metal, karat: _itmClean('karat', l.karat),
       weight_g: _itmClean('weight_g', l.weight_g), est_value: _itmClean('est_value', l.est_value) || 0,
-      cost: '', channel: itmChannelFromPlan(ship.plan, metal, desc), status: 'inspected', bin: _itmShipBin(ship),
+      cost: '', channel: channelFor(metal, desc, l.weight_g), status: 'inspected', bin: _itmShipBin(ship),
     };
   });
   // A piece already sent back is still in the note; don't bring it back.
@@ -302,7 +312,7 @@ function upsertItems(parsed) {
     };
     for (var i = 0; i < rows.length; i++) if (same(rows[i])) { rows.splice(i, 1); break; }
   });
-  if (!lines.length && !returned.length) rows = [_itmFromShipment(ship, 'inspected')];
+  if (!lines.length && !returned.length) { rows = [_itmFromShipment(ship, 'inspected')]; if (whole) rows[0].channel = whole; }
 
   var old = mine.filter(function (x) { return x.status === 'inspected'; });
   if (old.length) _itmDelete(old);
@@ -333,7 +343,20 @@ function _itmFind(itemId) {
   return _itmAll().filter(function (x) { return String(x.item_id) === String(itemId || ''); })[0] || null;
 }
 
+// A shipment nobody has split has no item yet: with shipment_id in place of
+// item_id it gets its one Items row here, with the updates applied.
 function updateItem(parsed) {
+  var shipId = String(parsed.shipment_id || '').trim();
+  if (!String(parsed.item_id || '').trim() && shipId) {
+    var ship = _itmShip(shipId), all = _itmAll();
+    if (!ship) return { success: false, error: 'shipment ' + shipId + ' not found' };
+    if (all.some(function (y) { return String(y.shipment_id) === shipId; })) return { success: false, error: shipId + ' changed, refresh and try again' };
+    if (shipmentSaleState(shipId).closed) return { success: false, error: shipId + ' is already sold' };
+    var row = _itmFromShipment(ship), u0 = parsed.updates || {};
+    ITM_EDITABLE.forEach(function (k) { if (u0[k] !== undefined) row[k] = _itmClean(k, u0[k]) || row[k]; });
+    _itmMirror(_itmAppend([row], all));
+    return { success: true, items: _itmOut(shipId, ship) };
+  }
   var x = _itmFind(parsed.item_id);
   if (!x) return { success: false, error: 'item ' + parsed.item_id + ' not found' };
   if (ITM_LIVE.indexOf(x.status) === -1) return { success: false, error: x.item_id + ' is ' + x.status + ' and can\'t be edited' };

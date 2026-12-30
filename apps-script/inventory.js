@@ -271,6 +271,7 @@ function getInventoryByBin() {
     bin_column: binCol, bin_count: count, all_bins: universe,
     bins: out, summary: summary,
     write_off: true,   // this version has writeOffItem
+    channel_edit: true,   // ...and updateItem takes a shipment nobody has split
   };
 }
 
@@ -364,6 +365,9 @@ function handleSetListing(parsed) {
 //  PLAN — what we intend to do with an item: list it on eBay, melt it, send
 //  it to Beached Gold, or hold it. One `plan` column on the shipment row,
 //  written through updateShipment exactly like the listing fields.
+//  Dec 30: the CRM sets each item's channel instead (updateItem) and no longer
+//  calls setInventoryPlan. It stays only so an old open tab keeps working; plans
+//  already on file still give never-split shipments their channel.
 // ═══════════════════════════════════════════════════════════════════════
 var INV_PLANS = ['', 'ebay', 'melt', 'beached', 'hold'];
 
