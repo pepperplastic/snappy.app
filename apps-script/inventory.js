@@ -107,7 +107,9 @@ function _invShelfTotals(s, ss8, now) {
   };
 }
 
-function getInventoryByBin() {
+// `exclude` (customer_id → true) leaves those customers' shipments out; ROI's
+// inventory value uses it. The Inventory tab itself never does.
+function getInventoryByBin(exclude) {
   var ss = SpreadsheetApp.openById(SHEET_ID);
 
   var shipSheet = ss.getSheetByName(TAB.SHIPMENTS);
@@ -148,6 +150,7 @@ function getInventoryByBin() {
     var id = String(s.shipment_id || '');
     var ss8 = saleState[id];
     if (!id || (ss8 && ss8.closed)) return;
+    if (exclude && exclude[String(s.customer_id || '')]) return;
     var partialSales = ss8 ? ss8.sales.length : 0;
     var stage = String(s.stage || '').toLowerCase().trim();
     var hold = itmHold(s, now);

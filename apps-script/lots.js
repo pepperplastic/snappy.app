@@ -127,8 +127,8 @@ function getLots() {
 }
 
 // Paid for, sitting in a lot, not settled yet. Shown in the ROI tooltip only.
-function lotsInTransit() {
-  var xs = _itmAll().filter(function (x) { return x.status === 'in_lot'; });
+function lotsInTransit(skipShips) {   // skipShips: shipment_id → true, left out
+  var xs = _itmAll().filter(function (x) { return x.status === 'in_lot' && !(skipShips && skipShips[x.shipment_id]); });
   return { count: xs.length, cost: _itmMoney(_itmSum(xs, function (x) { return _itmNum(x.cost); })) };
 }
 

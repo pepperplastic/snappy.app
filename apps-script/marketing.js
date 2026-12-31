@@ -537,14 +537,25 @@ var ROI_RZ = ['rz_gross', 'rz_ebay', 'rz_imputed', 'rz_cost'];
 function _roiRzEmpty() { return { rz_gross: 0, rz_ebay: 0, rz_imputed: 0, rz_cost: 0 }; }
 function _roiRzAdd(t, x, prefix) { ROI_RZ.forEach(function (k) { t[(prefix || '') + k] += x[k]; }); }
 
-function _roiRealized(sales, shipById) {
+// Is this Sales row's buyer one of `names`? Case and punctuation aside; a full
+// name also matches inside a longer buyer ("Jo Smith (cash)"). Same test as
+// buyerIsOneOf in crm.jsx.
+function _roiBuyerIs(buyer, names) {
+  var norm = function (v) { return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); };
+  var b = norm(buyer);
+  return names.some(function (n) { n = norm(n); return !!n && (b === n || (n.indexOf(' ') !== -1 && (' ' + b + ' ').indexOf(' ' + n + ' ') !== -1)); });
+}
+
+// `skip(sale)` leaves a row out of the figures; it still takes its part of a
+// shipment's cost, so the other rows' shares don't move.
+function _roiRealized(sales, shipById, skip) {
   var idx = _salesStateIndex(sales, shipById), seen = {}, out = { ships: {}, loose: _roiRzEmpty() };
   sales.forEach(function (sale) {
     var ids = _saleIds(sale);
     // _salesStateIndex lists a shipment's rows in this same order.
     var shares = ids.map(function (id) { seen[id] = seen[id] || 0; return idx[id].sales[seen[id]++].share; });
     var type = String(sale.sale_type || '').toLowerCase().trim();
-    if (type === 'expected') return;
+    if (type === 'expected' || (skip && skip(sale))) return;
     var amt = type === 'loss' ? 0 : (parseFloat(sale.amount) || 0), cb = _saleNum(sale.cost_basis);
     var isSale = ['loss', 'discretionary', 'melt'].indexOf(type) === -1;
     var writeOff = _saleIsItemWriteOff(sale), fromItem = type === 'melt' || writeOff;
@@ -581,7 +592,9 @@ function getMarketingRoi(parsed) {
   var excludeOver = parseFloat(parsed.exclude_over) || 0;
   var cache = CacheService.getScriptCache();
   var ver = cache.get('ROI_VER') || '0';
-  var cacheKey = 'ROI2|' + ver + '|' + from + '|' + to + '|' + matureDays + '|' + excludeOver;
+  // Customers left out of every figure but spend: the ids the CRM's toggle sends.
+  var exCust = customerIdSet(parsed.exclude_customers);
+  var cacheKey = 'ROI2|' + ver + '|' + from + '|' + to + '|' + matureDays + '|' + excludeOver + '|' + Object.keys(exCust).sort().join(',');
   if (!parsed.nocache) {
     var hit = cache.get(cacheKey);
     if (hit) { var o = JSON.parse(hit); o.cached = true; return o; }
@@ -604,8 +617,20 @@ function getMarketingRoi(parsed) {
   var custIdByEmail = {};
   custs.forEach(function (c) { var e = String(c.email || '').toLowerCase().trim(); if (e && c.customer_id) custIdByEmail[e] = c.customer_id; });
 
+  // An excluded customer never registered, as far as anything below can tell.
+  var exNames = [];
+  custs.forEach(function (c) {
+    if (!exCust[c.customer_id]) return;
+    if (String(c.name || '').trim()) exNames.push(c.name);
+    var e = String(c.email || '').toLowerCase().trim();
+    if (!e) return;
+    delete regByEmail[e];
+    idx.allRegs = (idx.allRegs || []).filter(function (g) { return g.email !== e; });
+  });
+
   // 3. Shipments grouped by customer
-  var ships = sheetToObjects(ss.getSheetByName(TAB.SHIPMENTS));
+  var allShips = sheetToObjects(ss.getSheetByName(TAB.SHIPMENTS)), exShips = {};
+  var ships = allShips.filter(function (s) { if (!exCust[s.customer_id]) return true; exShips[s.shipment_id] = true; return false; });
   var shipsByCust = {};
   ships.forEach(function (s) { if (s.customer_id) (shipsByCust[s.customer_id] = shipsByCust[s.customer_id] || []).push(s); });
   var ARRIVED = ROI_ARRIVED, PURCHASED = ROI_PURCHASED, FULFILLED = ROI_FULFILLED;
@@ -625,8 +650,9 @@ function getMarketingRoi(parsed) {
   // found over every one since launch, not just this window, so "not tied to a
   // source" means exactly that and never "registered outside the window".
   var shipById = {}, owner = {};
-  ships.forEach(function (s) { if (s.shipment_id) shipById[s.shipment_id] = s; });
-  var rz = _roiRealized(getSales(), shipById);
+  allShips.forEach(function (s) { if (s.shipment_id) shipById[s.shipment_id] = s; });
+  var rz = _roiRealized(getSales(), shipById, function (sale) { return _roiBuyerIs(sale.buyer_name, exNames); });
+  Object.keys(exShips).forEach(function (id) { delete rz.ships[id]; });   // a shared row keeps the others' part
   var ownFrom = new Date((from < '2026-01-01' ? from : '2026-01-01') + 'T00:00:00');
   function follows(s, reg) {   // registration creates the shipment; allow a day of slack
     var c = s.created_at ? new Date(s.created_at) : null;
@@ -776,7 +802,7 @@ function getMarketingRoi(parsed) {
   // Dec 14: a partly sold shipment counts at its remaining_appraised there.
   var invValue = 0, invCount = 0;
   try {
-    var invRes = getInventoryByBin();
+    var invRes = getInventoryByBin(exCust);
     // Manual items (Inventory Items tab) count here and only here.
     if (invRes && invRes.success) {
       invValue = Math.round(((invRes.summary.owned_appraised || 0) + (invRes.summary.manual_appraised || 0)) * 100) / 100;
@@ -787,10 +813,10 @@ function getMarketingRoi(parsed) {
 
   // Items at the refiner, not settled yet: not in inventory_value, shown beside it.
   var inLots = { count: 0, cost: 0 };
-  try { inLots = lotsInTransit(); } catch (e) { Logger.log('ROI in-lots figure unavailable: ' + e); }
+  try { inLots = lotsInTransit(exShips); } catch (e) { Logger.log('ROI in-lots figure unavailable: ' + e); }
 
   var out = {
-    success: true, from: from, to: to, mature_days: matureDays, exclude_over: excludeOver, generated_at: now.toISOString(),
+    success: true, from: from, to: to, mature_days: matureDays, exclude_over: excludeOver, exclude_customers: Object.keys(exCust), generated_at: now.toISOString(),
     inventory_value: invValue, inventory_count: invCount, in_lots_cost: inLots.cost, in_lots_count: inLots.count,
     excluded: excluded, realized: { untied: untied, excluded: rzExcluded }, index_source: idx.source,
     excluded_tests: { count: testsExcluded.length, emails: testsExcluded.sort() },
@@ -975,6 +1001,7 @@ function getMarketingRoiRecords(parsed) {
   var excludeOver = parseFloat(parsed.exclude_over) || 0;
   var wantChan  = String(parsed.channel || '').toLowerCase().trim();   // '' = every channel (the Total row)
   var wantAdset = String(parsed.adset || '').trim();                   // '' = the whole channel
+  var exCust = customerIdSet(parsed.exclude_customers);
 
   var ss = SpreadsheetApp.openById(SHEET_ID);
   var now = new Date();
@@ -990,6 +1017,7 @@ function getMarketingRoiRecords(parsed) {
   custs.forEach(function (c) {
     var e = String(c.email || '').toLowerCase().trim();
     if (!e || !c.customer_id) return;
+    if (exCust[c.customer_id]) { delete regByEmail[e]; return; }
     custIdByEmail[e] = c.customer_id;
     nameByEmail[e] = String(c.name || '').trim();
   });

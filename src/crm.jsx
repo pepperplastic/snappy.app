@@ -5224,7 +5224,9 @@ function saveAnalyticsSettings(s) {
 //  add/edit/delete. Each sale references one or more shipments (bundle).
 // ═══════════════════════════════════════════════════════════════════
 function SalesTab({shipments, customers}) {
-  const [sales, setSales] = useState([]);
+  const ex = useExcludedCustomers(shipments, customers);
+  const [allSales, setSales] = useState([]);
+  const sales = useMemo(()=>ex.sales(allSales),[allSales,ex]);   // what every figure below reads
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
   const [typeFilter, setTypeFilter] = useState("all");   // all | sale | loss | expected
@@ -5406,11 +5408,11 @@ function SalesTab({shipments, customers}) {
     });
     return out;
   })();
-  const partIdx = salesStateIndex(sales, shipById);
+  const partIdx = salesStateIndex(allSales, shipById);
 
   return <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden",padding:24,background:G.bg}}>
-    {showAdd && <SaleModal shipments={shipments} customers={customers} sales={sales} onSave={()=>{setShowAdd(false);loadSales();}} onCancel={()=>setShowAdd(false)} initialShipmentIds={[]}/>}
-    {editingSale && <SaleModal shipments={shipments} customers={customers} sales={sales} sale={editingSale} onSave={()=>{setEditingSale(null);loadSales();}} onCancel={()=>setEditingSale(null)} initialShipmentIds={String(editingSale.shipment_ids||"").split(",").map(x=>x.trim()).filter(Boolean)}/>}
+    {showAdd && <SaleModal shipments={shipments} customers={customers} sales={allSales} onSave={()=>{setShowAdd(false);loadSales();}} onCancel={()=>setShowAdd(false)} initialShipmentIds={[]}/>}
+    {editingSale && <SaleModal shipments={shipments} customers={customers} sales={allSales} sale={editingSale} onSave={()=>{setEditingSale(null);loadSales();}} onCancel={()=>setEditingSale(null)} initialShipmentIds={String(editingSale.shipment_ids||"").split(",").map(x=>x.trim()).filter(Boolean)}/>}
 
     <div style={{display:"flex",alignItems:"center",marginBottom:20,gap:14}}>
       <h2 style={{margin:0,fontSize:22,color:G.text}}>Sales</h2>
@@ -5435,6 +5437,8 @@ function SalesTab({shipments, customers}) {
           background:on?G.gold:"transparent",color:on?"#fff":G.muted,
           border:`1px solid ${on?G.gold:G.border}`}}>{label}{n>0?` ${n}`:""}</button>;
       })}
+      {ex.has && <button onClick={ex.toggle} title={ex.tip} style={{padding:"5px 14px",borderRadius:20,fontSize:12,fontWeight:600,cursor:"pointer",marginLeft:8,
+        background:ex.active?G.dark:"transparent",color:ex.active?G.cream:G.muted,border:`1px solid ${ex.active?G.dark:G.border}`}}>{ex.label}</button>}
       <div style={{flex:1}}/>
       {totalLost>0 && <span style={{fontSize:12,color:G.red}}>
         Lost: <strong>−${totalLost.toFixed(2)}</strong>
@@ -5494,7 +5498,7 @@ function SalesTab({shipments, customers}) {
                <td style={{padding:"10px 12px",fontWeight:600}}>{sale.buyer_name}{chip}</td>
                <td style={{padding:"10px 12px",fontSize:12,color:G.muted,maxWidth:300}}>
                  <div>{s.items.length} item{s.items.length!==1?"s":""}{s.customerNames?` · from ${s.customerNames}`:""}</div>
-                 <div style={{fontSize:11,marginTop:2}}>{s.ids.join(", ")}</div>
+                 <div style={{fontSize:11,marginTop:2}}>{s.ids.join(", ")}{sale._shared&&" · their share only"}</div>
                </td>
                <td style={{padding:"10px 12px",fontSize:12,color:G.text,maxWidth:200}}>
                  {sale.item_note || <span style={{color:G.muted}}>—</span>}
@@ -5518,7 +5522,7 @@ function SalesTab({shipments, customers}) {
                <td style={{padding:"10px 12px",textAlign:"right"}}>
                  {s.type==="melt" ? <span style={{fontSize:11,color:G.muted}} title="Written when the lot was settled">from lot</span>
                  : isItemWriteOff(sale) ? <span style={{fontSize:11,color:G.muted}} title="Written by Gift / write off on the item">from item</span> : <>
-                 <Btn v="ghost" small onClick={()=>setEditingSale(sale)}>Edit</Btn>
+                 <Btn v="ghost" small onClick={()=>setEditingSale(allSales.find(x=>x.sale_id===sale.sale_id)||sale)}>Edit</Btn>
                  <Btn v="ghost" small onClick={async()=>{
                    if(!confirm("Delete this sale?")) return;
                    const r = await apiPost({action:"deleteSale",sale_id:sale.sale_id});
@@ -5561,6 +5565,7 @@ function SalesTab({shipments, customers}) {
       totalLost={totalLost}
       totalExpected={totalExpected}
       totalCostAll={totalCostAll}
+      excluding={ex.active}
     />
   </div>;
 }
@@ -5576,7 +5581,7 @@ function SalesTab({shipments, customers}) {
 // ═══════════════════════════════════════════════════════════════
 const INVENTORY_EST_KEY = "sg_inventory_estimate";
 
-function InventoryEstimatePanel({totalProfit, totalLost, totalExpected, totalCostAll}) {
+function InventoryEstimatePanel({totalProfit, totalLost, totalExpected, totalCostAll, excluding}) {
   const [val, setVal] = useState("");
   const [updated, setUpdated] = useState("");
   const [editing, setEditing] = useState(false);
@@ -5646,7 +5651,7 @@ function InventoryEstimatePanel({totalProfit, totalLost, totalExpected, totalCos
       <div style={{...cell,flex:1,minWidth:150,background:"#FFF8EE",borderRadius:8}}>
         <div style={lbl}>Inventory on hand</div>
         <div style={{fontSize:20,fontWeight:700,color:G.gold,fontFamily:"monospace"}}>${inv.toFixed(0)}</div>
-        <div style={{fontSize:10,color:G.muted,marginTop:2}}>your estimate</div>
+        <div style={{fontSize:10,color:G.muted,marginTop:2}}>your estimate{excluding?" · all customers":""}</div>
       </div>
       <div style={{...cell,flex:1,minWidth:150,background:"#F5F8FF",borderRadius:8}}>
         <div style={lbl}>Expected</div>
@@ -5677,7 +5682,7 @@ const saleNum = v => { const n=parseFloat(String(v??"").replace(/[^0-9.\-]/g,"")
 const saleTrue = v => v===true || /^(true|yes|1)$/i.test(String(v??"").trim());
 function salesStateIndex(sales, shipById, excludeSaleId) {
   const out = {};
-  const st = id => out[id] || (out[id] = { sales:[], consumed:0, closed:false,
+  const st = id => out[id] || (out[id] = { sales:[], shares:[], consumed:0, closed:false,
     paid: parseFloat(shipById[id]?.purchase_price)||0, appraised: parseFloat(shipById[id]?.appraised_value)||0 });
   (sales||[]).forEach(sale => {
     if (excludeSaleId && sale.sale_id===excludeSaleId) return;
@@ -5690,7 +5695,7 @@ function salesStateIndex(sales, shipById, excludeSaleId) {
     const shares = {}; ids.forEach(id => { shares[id] = leftTotal>0 ? leftOf(id)/leftTotal : (paidTotal>0 ? st(id).paid/paidTotal : 1/ids.length); });
     ids.forEach(id => {
       const x = st(id), share = shares[id];
-      x.sales.push(sale);
+      x.sales.push(sale); x.shares.push(share);
       x.consumed += legacy ? x.paid : cb*share;
       if (legacy || saleTrue(sale.closes_shipment)) x.closed = true;
     });
@@ -6613,6 +6618,60 @@ const roiShipping = (arrived, purchased) => (arrived||0)*ROI_SHIP_IN + Math.max(
 // tab's hand-entered estimate) so the two tabs never disagree.
 // Not attributable by channel/window — a refiner lot doesn't know which ad it
 // came from — so this is one figure for the whole business.
+// ── "Exclude EY" (Dec 31) ─────────────────────────────────────────────
+// Customers named in EXCLUDED_CUSTOMERS on the Settings sheet, left out of every
+// ROI and Sales figure except ad spend while the toggle is on. One toggle, shown
+// on both tabs and remembered on this device. An Apps Script version without the
+// setting returns none, and the toggle doesn't show.
+const buyerNorm = v => String(v||"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+// Same test as _roiBuyerIs in marketing.gs.
+const buyerIsOneOf = (buyer, names) => { const b=buyerNorm(buyer); return names.some(x=>{ const n=buyerNorm(x); return !!n && (b===n || (n.includes(" ") && ` ${b} `.includes(` ${n} `))); }); };
+// Sales rows without those customers: gone when they are the buyer or own every
+// linked shipment; a row shared with someone else keeps the others' part, split
+// the way salesStateIndex splits its cost.
+function salesWithoutCustomers(sales, shipments, ids, names){
+  const shipById={}; (shipments||[]).forEach(s=>{ shipById[s.shipment_id]=s; });
+  const theirs = id => ids.includes(String(shipById[id]?.customer_id||""));
+  const idx = salesStateIndex(sales, shipById), cut = v => +v.toFixed(6);
+  return sales.flatMap(sale=>{
+    if(buyerIsOneOf(sale.buyer_name, names)) return [];
+    const all=saleIdsOf(sale), kept=all.filter(id=>!theirs(id));
+    if(kept.length===all.length) return [sale];
+    if(!kept.length) return [];
+    const part = kept.reduce((t,id)=>t+idx[id].shares[idx[id].sales.indexOf(sale)],0), cb = saleNum(sale.cost_basis);
+    return [{...sale, shipment_ids:kept.join(","), amount:cut((parseFloat(sale.amount)||0)*part), cost_basis:cb===null?"":cut(cb*part),
+      expected_extra:cut((parseFloat(sale.expected_extra)||0)*part)||"", _shared:true}];
+  });
+}
+const EXCLUDED_IDS_KEY = "snappy_excluded_customer_ids";   // last ids read, so a remembered "on" applies from the first load
+function useExcludedCustomers(shipments, customers){
+  const [on,setOn] = useSticky("snappy_exclude_customers", false);
+  const [setting,setSetting] = useState(()=>{ try{ return localStorage.getItem(EXCLUDED_IDS_KEY)||""; }catch{ return ""; } });
+  useEffect(()=>{ (async()=>{
+    try{
+      const r = await apiPost({action:"getSetting", key_name:"EXCLUDED_CUSTOMERS"});
+      if(!(r&&r.success)) return;
+      const v = String(r.value?.value||"");
+      setSetting(v); try{ localStorage.setItem(EXCLUDED_IDS_KEY, v); }catch{}
+    }catch(e){ console.warn("EXCLUDED_CUSTOMERS:", e); }
+  })(); },[]);
+  return useMemo(()=>{
+    const ids = [...new Set(setting.split(",").map(x=>x.trim()).filter(Boolean))];
+    const who = ids.map(id=>{
+      const name = String((customers||[]).find(c=>c.customer_id===id)?.name||"").trim();
+      const ships = (shipments||[]).filter(s=>s.customer_id===id);
+      const paid = ships.filter(s=>["complete","pending_payment","pending_leadsonline"].includes(String(s.stage||"").toLowerCase())).reduce((t,s)=>t+(parseFloat(s.purchase_price)||0),0);
+      return {id, name, initials:name.split(/\s+/).filter(Boolean).map(w=>w[0].toUpperCase()).join("")||id, count:ships.length, paid};
+    });
+    const active = on && ids.length>0;
+    return { has:ids.length>0, active, param:active?ids.join(","):"", toggle:()=>setOn(v=>!v),
+      label:"Exclude "+who.map(w=>w.initials).join(", "),
+      tip:"Removes "+who.map(w=>`${w.id}${w.name?" "+w.name:""} (${w.count} shipment${w.count===1?"":"s"}, ${money(w.paid)} paid)`).join(" and ")+" from all figures.",
+      ships: xs=>active ? (xs||[]).filter(s=>!ids.includes(String(s.customer_id||""))) : (xs||[]),
+      sales: xs=>active ? salesWithoutCustomers(xs, shipments, ids, who.map(w=>w.name)) : xs };
+  },[setting,on,shipments,customers]);
+}
+
 function computeRealizedMargin(sales, shipments, excludeOver, inventoryRec) {
   const PURCHASED = ["complete","pending_payment","pending_leadsonline"];
   const shipById = {}; shipments.forEach(s=>{ shipById[s.shipment_id]=s; });
@@ -6660,7 +6719,9 @@ function computeRealizedMargin(sales, shipments, excludeOver, inventoryRec) {
   return { gross, imputed, fees, expected, inventory, inventoryUpdated, paid, lossCost, cost, purchases, margin, excludedSales, excludedPaid };
 }
 
-function RoiTab({shipments}) {
+function RoiTab({shipments:allShipments, customers}) {
+  const ex = useExcludedCustomers(allShipments, customers);
+  const shipments = useMemo(()=>ex.ships(allShipments),[ex,allShipments]);
   const isMobile = useIsMobile();
   const [data,setData]       = useState(null);
   const [loading,setLoading] = useState(true);
@@ -6679,7 +6740,8 @@ function RoiTab({shipments}) {
   const [ledger,setLedger]   = useState([]);
   const [showLedger,setShowLedger] = useState(false);
   const [entry,setEntry]     = useState({date:roiDateStr(new Date()),channel:"cfd_flyer",campaign:"",spend:"",notes:""});
-  const [sales,setSales]     = useState(null);        // all Sales rows, for realized margin
+  const [allSales,setSales]  = useState(null);        // all Sales rows, for realized margin
+  const sales = useMemo(()=>allSales&&ex.sales(allSales),[allSales,ex]);
   const [spendRows,setSpendRows] = useState(null);     // all-time spend rows, for realized net
   const [sideErr,setSideErr]     = useState("");       // sales / spend fetch problems
   const [drill,setDrill]         = useState(null);     // count drill-down (RecordsDrawer)
@@ -6731,11 +6793,11 @@ function RoiTab({shipments}) {
   const load = useCallback(async (nocache=false)=>{
     setLoading(true); setErr("");
     try{
-      const r = await apiPost({action:"getMarketingRoi", from, to, mature_days:matureDays, exclude_over: excludeOn ? (parseFloat(excludeOver)||0) : 0, nocache:nocache||undefined});
+      const r = await apiPost({action:"getMarketingRoi", from, to, mature_days:matureDays, exclude_over: excludeOn ? (parseFloat(excludeOver)||0) : 0, exclude_customers:ex.param, nocache:nocache||undefined});
       if(r && r.success) setData(r); else setErr((r&&r.error)||"Couldn't load ROI");
     }catch(e){ setErr(e.message||String(e)); }
     setLoading(false);
-  },[from,to,matureDays,excludeOn,excludeOver]);
+  },[from,to,matureDays,excludeOn,excludeOver,ex.param]);
 
   const loadLedger = useCallback(async ()=>{
     try{ const r=await apiPost({action:"getAdSpend", from, to}); if(r&&r.success) setLedger(r.rows||[]); }catch{}
@@ -6791,7 +6853,7 @@ function RoiTab({shipments}) {
     setDrill({
       metric, name: label,
       action: "getMarketingRoiRecords",
-      params: {from, to, mature_days:matureDays, exclude_over: excludeOn?(parseFloat(excludeOver)||0):0,
+      params: {from, to, mature_days:matureDays, exclude_over: excludeOn?(parseFloat(excludeOver)||0):0, exclude_customers:ex.param,
                channel: chanKey||"", adset: adsetKey||""},
       extraCols: ROI_EXTRA_COLS,
       repeatFilter: custType,
@@ -6897,6 +6959,7 @@ function RoiTab({shipments}) {
         <input type="number" value={excludeOver} onChange={e=>setExcludeOver(e.target.value)} onBlur={()=>load()} onKeyDown={e=>{if(e.key==="Enter")load();}}
           style={{width:76,fontSize:12,padding:"4px 6px",border:`1px solid ${G.border}`,borderRadius:6}}/>
       </>}
+      {ex.has && <span title={ex.tip}>{chip(ex.active,ex.label,ex.toggle,true)}</span>}
       {data && data.channels.length>1 && <div style={{flexBasis:"100%",display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginTop:4}}>
         <span style={{fontSize:12,fontWeight:700,color:G.text}}>Source:</span>
         {chip(!channel,"All sources",()=>setChannel(""))}
@@ -9031,7 +9094,7 @@ if(!unlocked) return <PinGate onUnlock={()=>setUnlocked(true)}/>;
       {tab==="customers"&&<CustomersTab customers={customers} shipments={shipments} contactLogs={contactLogs} onUpdate={handleUpdate} onNewShipment={handleNewShipment}/>}
       {tab==="sales"    &&<SalesTab     shipments={shipments} customers={customers}/>}
       {tab==="marketing"&&<MarketingTab/>}
-      {tab==="roi"      &&<RoiTab shipments={shipments}/>}
+      {tab==="roi"      &&<RoiTab shipments={shipments} customers={customers}/>}
       {tab==="analytics"&&<AnalyticsTab shipments={shipments} customers={customers}/>}
       {tab==="comms"    &&<CommsTab/>}
       {tab==="inventory"&&<InventoryTab onOpenShipment={openShipmentFromTab}/>}
