@@ -5231,6 +5231,7 @@ function SalesTab({shipments, customers}) {
   const [showAdd, setShowAdd] = useState(false);
   const [typeFilter, setTypeFilter] = useState("all");   // all | sale | loss | expected
   const [editingSale, setEditingSale] = useState(null);
+  const [openLots, setOpenLots] = useState({});          // lot id → its rows are showing
 
   async function loadSales() {
     setLoading(true);
@@ -5378,23 +5379,23 @@ function SalesTab({shipments, customers}) {
   // Expected rows are projections — the header keeps them out of actuals, so the
   // footer does too, which is what makes All match the header line exactly. The
   // Expected view is the one place they're totalled, and it says "projected".
-  const footerRows = typeFilter === "expected" ? shown : shown.filter(x => saleType(x) !== "expected");
-  const foot = footerRows.reduce((t, x) => {
+  const totalsOf = rows => rows.filter(x => typeFilter === "expected" || saleType(x) !== "expected").reduce((t, x) => {
     const v = summarizeSale(x);
     t.gross  += saleType(x) === "loss" ? 0 : (parseFloat(x.amount) || 0);
     t.fees   += v.fees;
     t.cost   += v.totalCost;
     t.profit += v.profit;
     t.expected += v.expectedExtra;
+    t.rows++; if (v.imputed) t.imputed = true;
     return t;
-  }, {gross:0, fees:0, cost:0, profit:0, expected:0});
-  const footSkipped = shown.length - footerRows.length;   // expected rows in view but not in the totals
+  }, {gross:0, fees:0, cost:0, profit:0, expected:0, rows:0, imputed:false});
+  const foot = totalsOf(shown);
+  const footSkipped = shown.length - foot.rows;   // expected rows in view but not in the totals
 
   // Dec 14: rows that share a shipment sit together, newest group first.
   // A row joins the group of the first of its shipments that appears on
   // another shown row.
-  const shownOrdered = (()=>{
-    const byDate = shown.slice().sort((a,b)=>new Date(b.sale_date||b.created_at)-new Date(a.sale_date||a.created_at));
+  const groupByShipment = byDate => {
     const count = {}; byDate.forEach(x=>saleIdsOf(x).forEach(id=>{count[id]=(count[id]||0)+1;}));
     const keyOf = x => saleIdsOf(x).find(id=>count[id]>1) || null;
     const seen = {}, out = [];
@@ -5407,6 +5408,22 @@ function SalesTab({shipments, customers}) {
       members.forEach((y,i)=>out.push({sale:y,group:k,first:i===0,size:members.length}));
     });
     return out;
+  };
+  // Rows whose item note is a lot id sit under one header for the lot, collapsed
+  // until clicked. The lot takes the place of its newest row. Display only: the
+  // counts, filters and totals above read the rows themselves.
+  const lotOf = x => (String(x.item_note||"").trim().toUpperCase().match(/^LOT-\d+$/)||[])[0] || "";
+  const shownOrdered = (()=>{
+    const byDate = shown.slice().sort((a,b)=>new Date(b.sale_date||b.created_at)-new Date(a.sale_date||a.created_at));
+    const out = groupByShipment(byDate.filter(x=>!lotOf(x))), dateOf = x => new Date(x.sale_date||x.created_at).getTime();   // NaN (undated) never matches below
+    [...new Set(byDate.map(lotOf).filter(Boolean))].forEach(id=>{
+      const rows = byDate.filter(x=>lotOf(x)===id);
+      const entry = {lot:{id, rows, totals:totalsOf(rows), shipments:new Set(rows.flatMap(saleIdsOf)).size, manual:rows.filter(x=>!saleIdsOf(x).length).length}};
+      // Before the first older row, but never in the middle of a shipment's group.
+      const at = out.findIndex(e=>e.sale ? (!e.group||e.first) && dateOf(e.sale)<=dateOf(rows[0]) : dateOf(e.lot.rows[0])<dateOf(rows[0]));
+      out.splice(at<0?out.length:at, 0, entry);
+    });
+    return out.flatMap(e=>e.lot && openLots[e.lot.id] ? [e, ...groupByShipment(e.lot.rows)] : [e]);
   })();
   const partIdx = salesStateIndex(allSales, shipById);
 
@@ -5475,7 +5492,29 @@ function SalesTab({shipments, customers}) {
            </tr>
          </thead>
          <tbody>
-           {shownOrdered.map(({sale,group,first,size}) => {
+           {shownOrdered.map(({sale,group,first,size,lot}) => {
+             if (lot) {
+               const t = lot.totals, open = !!openLots[lot.id], num = {padding:"10px 12px",textAlign:"right"};
+               const star = t.imputed && <span style={{color:G.gold,fontWeight:700}} title="Includes an assumed cost">*</span>;
+               const buyers = [...new Set(lot.rows.map(x=>String(x.buyer_name||"").trim()).filter(Boolean))].join(", ");
+               return <tr key={"lot-"+lot.id} onClick={()=>setOpenLots(o=>({...o,[lot.id]:!o[lot.id]}))} title={open?"Hide this lot's rows":"Show this lot's rows"}
+                 style={{borderBottom:`1px solid ${G.border}`,fontSize:13,fontWeight:600,background:"#FFF8EE",cursor:"pointer"}}>
+                 <td style={{padding:"10px 12px",borderLeft:`3px solid ${G.gold}`,whiteSpace:"nowrap"}}>
+                   <button aria-expanded={open} style={{background:"none",border:"none",padding:0,font:"inherit",fontWeight:700,color:G.gold,cursor:"pointer"}}>{open?"▾":"▸"} {lot.id}</button>
+                   <div style={{fontSize:11,fontWeight:400,color:G.muted,marginTop:2}}>{fmtSaleDate(lot.rows[0].sale_date || lot.rows[0].created_at)}</div>
+                 </td>
+                 <td style={{padding:"10px 12px"}}>{buyers||"—"}</td>
+                 <td colSpan={3} style={{padding:"10px 12px",fontSize:12,fontWeight:400,color:G.muted}}>
+                   {lot.shipments} shipment{lot.shipments!==1?"s":""}{lot.manual>0?` · ${lot.manual} with no shipment`:""}
+                 </td>
+                 <td style={{...num,color:G.muted}}>${t.cost.toFixed(2)}{star}</td>
+                 <td style={num}>${t.gross.toFixed(2)}</td>
+                 <td style={{...num,color:G.muted,fontSize:12}}>{t.fees>0 ? "−$"+t.fees.toFixed(2) : "—"}</td>
+                 <td style={{...num,color:t.profit>=0?G.green:G.red}}>${t.profit.toFixed(2)}{star}</td>
+                 <td style={{...num,fontSize:12,color:G.muted}}>{t.cost>0 ? (t.profit/t.cost*100).toFixed(0)+"%" : "—"}{star}</td>
+                 <td/>
+               </tr>;
+             }
              const s = summarizeSale(sale);
              const gst = group ? partIdx[group] : null;
              const groupHead = group && first ? <tr key={"g-"+group+"-"+sale.sale_id} style={{background:"#FFF8EE"}}>
